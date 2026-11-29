@@ -404,20 +404,20 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_neural_engine_refuses_audio_without_an_audio_package_and_says_how_to_get_one() {
-        let error = build(
-            EngineKind::Multimodal,
-            &EngineArgs {
-                device: Some("ane".into()),
-                modalities: Some(vec!["text".into(), "audio".into()]),
-                ..EngineArgs::default()
-            },
-        )
-        .err()
-        .unwrap()
-        .to_string();
-        assert!(error.contains("audio package"), "{error}");
-        assert!(error.contains("Neural Engine"), "{error}");
+    fn the_neural_engine_serves_audio_by_default_from_the_pinned_package() {
+        // Building reads nothing: the pinned package is fetched when the first clip comes.
+        for modalities in [None, Some(vec!["text".to_string(), "audio".to_string()])] {
+            let engine = build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: Some("ane".into()),
+                    modalities,
+                    ..EngineArgs::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(engine.kind(), EngineKind::Multimodal);
+        }
     }
 
     #[cfg(target_os = "macos")]

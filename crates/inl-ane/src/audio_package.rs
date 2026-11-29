@@ -5,6 +5,7 @@
 
 use crate::audio::AudioManifest;
 use crate::package::{sha256_file, FileSpec, PackageSpec};
+use inl_core::hub::hf_repo_at;
 use inl_core::{InlError, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -31,9 +32,31 @@ pub(crate) struct AudioPackage {
     pub manifest_sha256: String,
 }
 
-/// Audio packages this crate pins by Hub revision and manifest sha256, as `(model, repo)`. None is published yet:
-/// a package is named by its directory until one is.
-pub(crate) const KNOWN_AUDIO_PACKAGES: &[(&str, &str)] = &[];
+/// An audio package this crate pins by Hub commit and by the sha256 of that commit's manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KnownAudioPackage {
+    /// The checkpoint whose audio tower it is (`--model`).
+    pub model: &'static str,
+    pub repo: &'static str,
+    pub revision: &'static str,
+    pub manifest_sha256: &'static str,
+}
+
+/// Audio packages by model; the package repo id resolves too.
+pub(crate) const KNOWN_AUDIO_PACKAGES: &[KnownAudioPackage] = &[KnownAudioPackage {
+    model: "google/embeddinggemma-2",
+    // Built by `scripts/ane/build_embeddinggemma2_audio.py`.
+    repo: "NomaDamas/embeddinggemma-2-audio-ane",
+    revision: "0f9c97286f697632e0aaf5c04eb5664cf68be410",
+    manifest_sha256: "074ec0f1a7711d382151073572c6053f3ef5730ccb324f2cd9f067f1f40f8667",
+}];
+
+/// The pinned audio package `id` names (a model or its package repo), if there is one.
+pub(crate) fn known(id: &str) -> Option<&'static KnownAudioPackage> {
+    KNOWN_AUDIO_PACKAGES
+        .iter()
+        .find(|package| package.model == id || package.repo == id)
+}
 
 impl AudioPackage {
     /// The `.mlpackage` of the audio functions.
@@ -95,46 +118,83 @@ impl AudioPackage {
     }
 }
 
-/// Find the audio package `id` names (a package directory) and check it is whole.
-pub(crate) fn resolve(id: &str) -> Result<AudioPackage> {
-    let local = Path::new(id);
-    if !local.is_dir() {
-        let known: Vec<&str> = KNOWN_AUDIO_PACKAGES
-            .iter()
-            .map(|(model, _)| *model)
-            .collect();
-        return Err(InlError::Config(format!(
-            "no Apple Neural Engine audio package for {id}: name the directory of one built with \
-             scripts/ane/build_embeddinggemma2_audio.py{}",
-            if known.is_empty() {
-                String::new()
-            } else {
-                format!(" (or one of {})", known.join(", "))
-            }
-        )));
-    }
-    let bytes = std::fs::read(local.join("manifest.json"))?;
+fn parse_manifest(path: &Path) -> Result<(AudioPackageManifest, String)> {
+    let bytes = std::fs::read(path)?;
     let manifest_sha256 = hex::encode(Sha256::digest(&bytes));
     let manifest: AudioPackageManifest = serde_json::from_slice(&bytes).map_err(|error| {
         InlError::Config(format!(
             "{}: not an audio package manifest (it needs `audio`, `packages` and `files`): {error}",
-            local.display()
+            path.display()
         ))
     })?;
+    Ok((manifest, manifest_sha256))
+}
+
+/// Find the audio package `id` names (a package directory, or a model with a pinned package, fetched into
+/// `cache_dir` when it is not there yet) and check it is whole.
+pub(crate) fn resolve(id: &str, cache_dir: PathBuf) -> Result<AudioPackage> {
+    let local = Path::new(id);
+    if local.is_dir() {
+        let (manifest, manifest_sha256) = parse_manifest(&local.join("manifest.json"))?;
+        let package = AudioPackage {
+            root: local.to_path_buf(),
+            manifest,
+            manifest_sha256,
+        };
+        package.mlpackage()?;
+        for file in package.needed_files() {
+            if !package.path(&file.path).is_file() {
+                return Err(InlError::Inference(format!(
+                    "audio package file {} is missing from {}",
+                    file.path,
+                    local.display()
+                )));
+            }
+        }
+        return Ok(package);
+    }
+    let Some(pin) = known(id) else {
+        let models: Vec<&str> = KNOWN_AUDIO_PACKAGES
+            .iter()
+            .map(|package| package.model)
+            .collect();
+        return Err(InlError::Config(format!(
+            "no Apple Neural Engine audio package for {id}: name the directory of one built with \
+             scripts/ane/build_embeddinggemma2_audio.py, or a model that has one ({})",
+            models.join(", ")
+        )));
+    };
+    let repo = hf_repo_at(pin.repo, pin.revision, cache_dir)?;
+    let fetch = |name: &str| {
+        repo.get(name)
+            .map_err(|error| InlError::Inference(format!("ANE audio package {error}")))
+    };
+    let manifest_path = fetch("manifest.json")?;
+    let (manifest, manifest_sha256) = parse_manifest(&manifest_path)?;
+    if manifest_sha256 != pin.manifest_sha256 {
+        return Err(InlError::Inference(format!(
+            "{}@{}: manifest.json sha256 {manifest_sha256} is not the pinned {}",
+            pin.repo, pin.revision, pin.manifest_sha256
+        )));
+    }
+    let root = manifest_path
+        .parent()
+        .expect("a cached file has a snapshot directory")
+        .to_path_buf();
     let package = AudioPackage {
-        root: local.to_path_buf(),
+        root,
         manifest,
         manifest_sha256,
     };
     package.mlpackage()?;
-    for file in package.needed_files() {
-        if !package.path(&file.path).is_file() {
-            return Err(InlError::Inference(format!(
-                "audio package file {} is missing from {}",
-                file.path,
-                local.display()
-            )));
-        }
+    let names: Vec<String> = package
+        .needed_files()
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    for name in names {
+        tracing::debug!(repo = pin.repo, file = %name, "fetching ANE audio package file");
+        fetch(&name)?;
     }
     Ok(package)
 }
@@ -174,7 +234,7 @@ mod tests {
     fn a_package_directory_resolves_and_verifies() {
         let dir = tempfile::tempdir().unwrap();
         write_package(dir.path(), b"weights", b"weights");
-        let package = resolve(dir.path().to_str().unwrap()).unwrap();
+        let package = resolve(dir.path().to_str().unwrap(), PathBuf::from("/unused")).unwrap();
         assert_eq!(package.manifest.name, "test-audio-ane");
         assert_eq!(package.manifest.audio.functions.len(), 1);
         assert_eq!(
@@ -190,10 +250,10 @@ mod tests {
         // The NOTICE is in the manifest but not on disk: a license file is not needed to run.
         let dir = tempfile::tempdir().unwrap();
         write_package(dir.path(), b"weights", b"weights");
-        assert!(resolve(dir.path().to_str().unwrap()).is_ok());
+        assert!(resolve(dir.path().to_str().unwrap(), PathBuf::from("/unused")).is_ok());
         // A file it does read, missing, is named.
         std::fs::remove_file(dir.path().join("selftest.bin")).unwrap();
-        let error = resolve(dir.path().to_str().unwrap())
+        let error = resolve(dir.path().to_str().unwrap(), PathBuf::from("/unused"))
             .err()
             .unwrap()
             .to_string();
@@ -204,7 +264,7 @@ mod tests {
     fn a_file_that_differs_from_the_manifest_is_rejected_by_name() {
         let dir = tempfile::tempdir().unwrap();
         write_package(dir.path(), b"WEIGHTS", b"weights");
-        let package = resolve(dir.path().to_str().unwrap()).unwrap();
+        let package = resolve(dir.path().to_str().unwrap(), PathBuf::from("/unused")).unwrap();
         // Same size: only the hash catches it.
         package.verify(true).unwrap();
         let error = package.verify(false).unwrap_err().to_string();
@@ -219,12 +279,33 @@ mod tests {
     }
 
     #[test]
+    fn embeddinggemma_2_has_a_pinned_audio_package() {
+        let pin = known("google/embeddinggemma-2").expect("pinned");
+        assert!(pin.repo.contains('/'));
+        // A pin is a full commit and a full sha256, so what runs is what was reviewed.
+        assert_eq!(pin.revision.len(), 40, "{}", pin.revision);
+        assert_eq!(pin.manifest_sha256.len(), 64, "{}", pin.manifest_sha256);
+        assert!(pin
+            .revision
+            .chars()
+            .chain(pin.manifest_sha256.chars())
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // The package repo names it too; anything else does not.
+        assert!(known(pin.repo).is_some());
+        assert!(known("org/not-a-model").is_none());
+    }
+
+    #[test]
     fn an_id_that_is_not_a_package_says_how_to_name_one() {
-        let error = resolve("org/not-a-package").err().unwrap();
+        let error = resolve("org/not-a-package", PathBuf::from("/unused"))
+            .err()
+            .unwrap();
         assert!(matches!(&error, InlError::Config(_)), "{error}");
         let message = error.to_string();
         assert!(message.contains("audio package"), "{message}");
         assert!(message.contains("directory"), "{message}");
+        // It also says which model has a package of its own.
+        assert!(message.contains("google/embeddinggemma-2"), "{message}");
     }
 
     #[test]
@@ -235,7 +316,7 @@ mod tests {
             serde_json::json!({"name": "text-only", "packages": {}, "files": []}).to_string(),
         )
         .unwrap();
-        let error = resolve(dir.path().to_str().unwrap())
+        let error = resolve(dir.path().to_str().unwrap(), PathBuf::from("/unused"))
             .err()
             .unwrap()
             .to_string();

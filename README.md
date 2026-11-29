@@ -133,8 +133,9 @@ engine returns. It is opt-in, like the text model. A video is its frames
 (1 per second, at most 32, 140 soft tokens each, as the reference samples them)
 through the same vision functions, so it costs no extra weights; it needs
 `ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`). Audio runs from a package of
-its own (below); without one `--modalities` may name `text`, `image` and `video`,
-and a request with audio is refused with a message that says how to get one.
+its own (below), pinned like the other one and fetched (587 MB) when the first clip
+comes, so an engine that never sees audio never downloads it; `--modalities text,image,video`
+leaves the audio tower out and a request with audio is then refused with 422.
 
 The package ships three vision functions, for 70, 140 and 280 soft tokens per
 image (630, 1260 and 2520 patches); the default is 280, the reference budget
@@ -200,11 +201,12 @@ part of the text and image one: `scripts/ane/build_embeddinggemma2_audio.py` con
 it from the checkpoint (about 2.5 minutes on an M4 Max; `scripts/ane/requirements.txt`
 plus `torch`, `coremltools`) into four fp16 functions for 5, 10, 20 and 30 s clips
 (125, 250, 500 and 750 soft tokens), sharing one copy of the weights (587 MB). Pass its
-directory as `--audio-package`; the first load hashes it, compiles it for this Mac and
+directory as `--audio-package`, or leave it out: EmbeddingGemma 2 has a pinned package,
+[NomaDamas/embeddinggemma-2-audio-ane](https://huggingface.co/NomaDamas/embeddinggemma-2-audio-ane)
+(`KNOWN_AUDIO_PACKAGES` holds its commit and manifest sha256), fetched by the first clip. The
+first clip hashes it, compiles it for this Mac and
 checks each function on first use against Hugging Face fp32 tokens (digest cosine at
 least 0.999, relative error at most 0.05; the build measured 0.99984 and 0.018 at worst).
-No audio package is published yet, so none is pinned: `KNOWN_AUDIO_PACKAGES` is empty
-until one is.
 
 The host decodes with `ffmpeg` (any container, 16 kHz mono, at most 30 s; a longer clip
 is cut, not split) and computes the log-mel frames with the code of the Metal engine;
@@ -222,6 +224,31 @@ over. Warm, over `inl serve` with the text and audio towers, ffmpeg decode inclu
 | 30 s clip | 391 ms | 412 ms |
 | process footprint idle / after | 80 / 437 MB | 2.5 / 2.9 GB |
 
+#### Measured on real files
+
+Real data over `inl serve --multimodal` on an M4 Max, ANE against Metal f32, run alternately
+twice (the table is the second round, with the compile caches warm; the machine was busy, load
+average 11 to 20): MIRACL ko passages (192 for indexing, 48 sentence-long queries) and
+HippoCamp's personal files (24 images, 16 mp3, 8 mp4, whatever length they have). Query is one
+item per request, p50; index is batches (text 32, images 8, audio 4) or one video at a time, in items
+per second.
+
+| | query ANE | query Metal | index ANE | index Metal | faster |
+|---|---:|---:|---:|---:|---|
+| text | 6 ms | 16 ms | 103 /s | 38 to 49 /s | ANE |
+| audio (30 s cap) | 437 ms | 514 ms | 2.55 /s | 1.76 /s | ANE |
+| image | 515 ms | 235 to 265 ms | 1.77 /s | 3.48 /s | Metal |
+| video | 5.8 s | 3.6 s | 0.21 /s | 0.33 /s | Metal |
+
+Process footprint (`footprint`) is about 0.6 GB on the Neural Engine against 5.65 GB on Metal. The
+Neural Engine process shows a larger resident set (1.5 to 2.3 GB) because the model files are
+mapped. Startup: the ANE server is up in 0.5 s and each tower's first call takes 2 to 3 s (video
+8 s); the very first video on a Mac compiles its functions for the Neural Engine, which took 117 s
+once. The same files on both engines agree to cosine >= 0.99997 (text), 0.99987 (image), 0.99962
+(audio) and 0.99996 (video), and every item's nearest neighbour is the same. The Neural Engine is
+therefore not faster across the board: text and audio are faster on it, images and video on Metal.
+A request over `--max-request-bytes` (32 MB by default, after base64) is refused with 413.
+
 ## The daemon
 
 ```sh
@@ -233,8 +260,8 @@ inl serve --sparse                # KURE-Sparse-nano, the sparse default (on the
 inl serve --multimodal            # EmbeddingGemma 2: text + image + video + audio
 inl serve --model perplexity-ai/pplx-embed-v2-late-0.6b   # late interaction: one vector per token
 inl serve --multimodal --modalities text,audio   # load only the towers listed
-inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video on the Neural Engine
-inl serve --multimodal --device ane --audio-package <dir>   # ... and audio, from a package built by scripts/ane/build_embeddinggemma2_audio.py
+inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video + audio on the Neural Engine
+inl serve --multimodal --device ane --audio-package <dir>   # ... audio from a package you built with scripts/ane/build_embeddinggemma2_audio.py
 inl serve --model <repo-or-dir> --device cuda --dtype bf16
 inl serve --model google/embeddinggemma-2 --device ane   # opt in: EmbeddingGemma 2 on the Apple Neural Engine
 

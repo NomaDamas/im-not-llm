@@ -135,7 +135,12 @@ async fn load_reports_a_text_and_image_engine_on_the_neural_engine() {
     assert_eq!(info.dimension, 768);
     assert_eq!(
         info.modalities,
-        [Modality::Text, Modality::Image, Modality::Video]
+        [
+            Modality::Text,
+            Modality::Image,
+            Modality::Video,
+            Modality::Audio
+        ]
     );
     assert!(model.is_loaded());
 }
@@ -526,18 +531,15 @@ fn audio_golden() -> AudioGolden {
 }
 
 /// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
-/// `scripts/ane/build_embeddinggemma2_audio.py`; none is published yet).
+/// `scripts/ane/build_embeddinggemma2_audio.py`), else the one pinned for the model, which is
+/// fetched from the Hub.
 fn audio_package() -> Option<String> {
-    let package = std::env::var("INL_TEST_AUDIO_PACKAGE").ok();
-    if package.is_none() {
-        eprintln!("skipping: set INL_TEST_AUDIO_PACKAGE to a built audio package directory");
-    }
-    package
+    std::env::var("INL_TEST_AUDIO_PACKAGE").ok()
 }
 
-fn audio_embedder(package: String) -> AneMultimodalEmbedder {
+fn audio_embedder(package: Option<String>) -> AneMultimodalEmbedder {
     AneMultimodalEmbedder::new(AneMultimodalOptions {
-        audio_package: Some(package),
+        audio_package: package,
         ..AneMultimodalOptions::default()
     })
     .unwrap()
@@ -592,9 +594,7 @@ fn fixture_wav() -> String {
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
 async fn an_audio_clip_matches_the_fp32_reference() {
-    let Some(package) = audio_package() else {
-        return;
-    };
+    let package = audio_package();
     let golden = audio_golden();
     let model = audio_embedder(package);
     let info = model.load().await.unwrap();
@@ -614,9 +614,7 @@ async fn an_audio_clip_matches_the_fp32_reference() {
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
 async fn audio_inside_a_text_matches_the_fp32_reference() {
-    let Some(package) = audio_package() else {
-        return;
-    };
+    let package = audio_package();
     let golden = audio_golden();
     let model = audio_embedder(package);
     let vectors = model
@@ -644,9 +642,7 @@ async fn audio_inside_a_text_matches_the_fp32_reference() {
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package, ffmpeg and Metal"]
 async fn an_mp3_and_a_clip_past_the_cap_match_the_metal_engine_on_the_same_samples() {
-    let Some(package) = audio_package() else {
-        return;
-    };
+    let package = audio_package();
     let wav = fixture_wav();
     let clips = [
         (
@@ -732,9 +728,7 @@ async fn an_mp3_and_a_clip_past_the_cap_match_the_metal_engine_on_the_same_sampl
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
 async fn audio_an_image_a_video_and_a_text_share_one_request_without_changing_each_other() {
-    let Some(package) = audio_package() else {
-        return;
-    };
+    let package = audio_package();
     let golden = golden();
     let model = audio_embedder(package);
     let wav = || audio_only(audio_file(&audio_golden().audio));
@@ -784,8 +778,12 @@ async fn audio_an_image_a_video_and_a_text_share_one_request_without_changing_ea
 
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine"]
-async fn an_engine_without_an_audio_package_refuses_audio_by_name() {
-    let model = embedder();
+async fn an_engine_with_the_audio_tower_left_out_refuses_audio_by_name() {
+    let model = AneMultimodalEmbedder::new(AneMultimodalOptions {
+        modalities: Some(vec![Modality::Text, Modality::Image, Modality::Video]),
+        ..AneMultimodalOptions::default()
+    })
+    .unwrap();
     model.load().await.unwrap();
     let error = model
         .embed(vec![audio_only(audio_file("audio_clip.wav"))])
@@ -793,5 +791,4 @@ async fn an_engine_without_an_audio_package_refuses_audio_by_name() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("audio"), "{error}");
-    assert!(error.contains("audio package"), "{error}");
 }

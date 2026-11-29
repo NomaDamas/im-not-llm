@@ -70,11 +70,13 @@ pub struct AneMultimodalOptions {
     pub video_fps: f64,
     /// The towers to serve: `text`, `image` and `video` (a video is its frames
     /// through the image tower, so it costs no extra weights), and `audio` when
-    /// `audio_package` names one. The default is every tower there is.
+    /// the model has an audio package (the one pinned for it, or `audio_package`).
+    /// The default is every tower there is.
     pub modalities: Option<Vec<Modality>>,
     /// The directory of an audio package (`scripts/ane/build_embeddinggemma2_audio.py`):
     /// the audio tower is a package of its own, not part of the text and image one.
-    /// `None` serves no audio.
+    /// `None` uses the package pinned for the model, fetched from the Hub when the first
+    /// clip comes (a model with none serves no audio).
     pub audio_package: Option<String>,
     /// Output width: 768, or a Matryoshka prefix of 512, 256 or 128 that is
     /// re-normalized.
@@ -101,6 +103,18 @@ impl Default for AneMultimodalOptions {
 }
 
 impl AneMultimodalOptions {
+    /// Whether there is an audio package to serve: the one named, or the one pinned for the model.
+    fn has_audio_source(&self) -> bool {
+        self.audio_package.is_some() || audio_package::known(&self.id).is_some()
+    }
+
+    /// The audio package to open when the first clip comes: the one named, else the model's pinned one.
+    fn audio_source(&self) -> Option<String> {
+        self.audio_package
+            .clone()
+            .or_else(|| audio_package::known(&self.id).map(|pin| pin.model.to_string()))
+    }
+
     /// The towers this engine serves, after checking the options.
     fn validate(&self) -> Result<Vec<Modality>> {
         if !SUPPORTED_SOFT_TOKENS.contains(&self.max_soft_tokens) {
@@ -129,14 +143,14 @@ impl AneMultimodalOptions {
         }
         let wanted = self.modalities.clone().unwrap_or_else(|| {
             let mut all = vec![Modality::Text, Modality::Image, Modality::Video];
-            if self.audio_package.is_some() {
+            if self.has_audio_source() {
                 all.push(Modality::Audio);
             }
             all
         });
         let mut modalities = Vec::new();
         for modality in wanted {
-            if modality == Modality::Audio && self.audio_package.is_none() {
+            if modality == Modality::Audio && !self.has_audio_source() {
                 return Err(InlError::Config(
                     "the Neural Engine has no audio tower without an audio package: build one with \
                      scripts/ane/build_embeddinggemma2_audio.py and pass its directory (audio_package, \
@@ -185,7 +199,7 @@ impl AneMultimodalEmbedder {
         let modalities = options.validate()?;
         let with_vision = needs_vision(&modalities);
         let audio_package = if needs_audio(&modalities) {
-            options.audio_package.clone()
+            options.audio_source()
         } else {
             None
         };
@@ -535,25 +549,79 @@ struct AudioSelfTestCase {
 /// The inputs an audio function takes, by name.
 const AUDIO_INPUTS: [&str; 4] = ["features", "keep1", "band", "bias"];
 
-impl AudioRuntime {
-    /// Resolve and compile the audio package at `path`, check the tokenizer knows
-    /// its placeholders, and read its self-test. Loads no function.
-    pub(crate) fn load(path: &str, cache: &Path, tokenizer: &Tokenizer) -> Result<Self> {
-        for (token, id) in [
-            (vision::AUDIO_PLACEHOLDER, vision::AUDIO_PLACEHOLDER_ID),
-            (vision::AUDIO_OPEN, vision::AUDIO_OPEN_ID),
-            (vision::AUDIO_CLOSE, vision::AUDIO_CLOSE_ID),
-        ] {
-            match tokenizer.token_to_id(token) {
-                Some(found) if found == id => {}
-                other => {
-                    return Err(InlError::Inference(format!(
-                        "the package tokenizer maps {token} to {other:?}, expected id {id}"
-                    )))
-                }
+/// Whether the tokenizer maps the audio placeholders to the ids the audio tower is built for.
+pub(crate) fn check_audio_tokens(tokenizer: &Tokenizer) -> Result<()> {
+    for (token, id) in [
+        (vision::AUDIO_PLACEHOLDER, vision::AUDIO_PLACEHOLDER_ID),
+        (vision::AUDIO_OPEN, vision::AUDIO_OPEN_ID),
+        (vision::AUDIO_CLOSE, vision::AUDIO_CLOSE_ID),
+    ] {
+        match tokenizer.token_to_id(token) {
+            Some(found) if found == id => {}
+            other => {
+                return Err(InlError::Inference(format!(
+                    "the package tokenizer maps {token} to {other:?}, expected id {id}"
+                )))
             }
         }
-        let package = audio_package::resolve(path)?;
+    }
+    Ok(())
+}
+
+/// The audio half of a loaded engine. The package is large (about 590 MB) and most engines never see
+/// a clip, so it is fetched, checked and compiled by the first clip, outside the Neural Engine's
+/// deadline, and then kept.
+pub(crate) struct AudioSlot {
+    source: Option<String>,
+    cache: PathBuf,
+    runtime: std::sync::OnceLock<AudioRuntime>,
+    /// One clip opens the package; the others wait for it.
+    opening: std::sync::Mutex<()>,
+}
+
+impl AudioSlot {
+    pub(crate) fn new(source: Option<String>, cache: PathBuf) -> Self {
+        Self {
+            source,
+            cache,
+            runtime: std::sync::OnceLock::new(),
+            opening: std::sync::Mutex::new(()),
+        }
+    }
+
+    /// The runtime, if a clip has opened it.
+    pub(crate) fn opened(&self) -> Option<&AudioRuntime> {
+        self.runtime.get()
+    }
+
+    /// The runtime, opening the package on the first call. A failure is not kept.
+    pub(crate) fn get(&self) -> Result<&AudioRuntime> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime);
+        }
+        let Some(source) = &self.source else {
+            return Err(InlError::InvalidInput(
+                "audio input is not enabled: the Neural Engine serves audio from an audio package (audio_package, --audio-package)"
+                    .into(),
+            ));
+        };
+        let _opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime);
+        }
+        let runtime = AudioRuntime::open(source, &self.cache)?;
+        Ok(self.runtime.get_or_init(|| runtime))
+    }
+}
+
+impl AudioRuntime {
+    /// Resolve and compile the audio package `source` names (a directory, or a model with a
+    /// pinned package), and read its self-test. Loads no function.
+    pub(crate) fn open(source: &str, cache: &Path) -> Result<Self> {
+        let package = audio_package::resolve(source, cache.to_path_buf())?;
         let spec = package.mlpackage()?;
         for (name, function) in &package.manifest.audio.functions {
             let declared = spec.functions.get(name).ok_or_else(|| {
@@ -972,18 +1040,13 @@ impl Loaded {
 
 impl Loaded {
     fn audio(&self) -> Result<&AudioRuntime> {
-        self.audio.as_ref().ok_or_else(|| {
-            InlError::InvalidInput(
-                "audio input is not enabled: the Neural Engine serves audio from an audio package (audio_package, --audio-package)"
-                    .into(),
-            )
-        })
+        self.audio.get()
     }
 
     /// Whether audio function `bucket` is already loaded.
     pub(crate) fn audio_function_loaded(&self, bucket: usize) -> bool {
         self.audio
-            .as_ref()
+            .opened()
             .is_some_and(|audio| audio.functions.lock().contains_key(&bucket))
     }
 
@@ -1133,9 +1196,15 @@ mod tests {
     fn the_default_serves_text_and_images_at_the_full_width() {
         let modalities = options().validate().unwrap();
         // A video is its frames through the image tower: it costs no extra weights.
+        // ... and so does audio: EmbeddingGemma 2 has a pinned audio package.
         assert_eq!(
             modalities,
-            [Modality::Text, Modality::Image, Modality::Video]
+            [
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio
+            ]
         );
         assert_eq!(options().max_soft_tokens, 280);
         assert_eq!(options().max_video_soft_tokens, 140);
@@ -1188,7 +1257,9 @@ mod tests {
 
     #[test]
     fn audio_without_an_audio_package_is_refused_with_how_to_get_one() {
+        // A package of some other model: nothing is pinned for it.
         let error = AneMultimodalOptions {
+            id: "/some/other/package".into(),
             modalities: Some(vec![Modality::Text, Modality::Audio]),
             ..options()
         }
@@ -1201,8 +1272,40 @@ mod tests {
     }
 
     #[test]
+    fn a_package_without_a_pinned_audio_package_serves_no_audio_unless_given_one() {
+        let other = AneMultimodalOptions {
+            id: "/some/other/package".into(),
+            ..options()
+        };
+        assert_eq!(
+            other.validate().unwrap(),
+            [Modality::Text, Modality::Image, Modality::Video]
+        );
+    }
+
+    #[test]
+    fn the_audio_package_opens_on_the_first_clip_not_at_load() {
+        // No source: audio is not enabled, and the error says what to do.
+        let none = AudioSlot::new(None, PathBuf::from("/unused"));
+        let error = none.get().err().unwrap();
+        assert!(matches!(error, InlError::InvalidInput(_)), "{error}");
+        assert!(error.to_string().contains("audio"), "{error}");
+        // A source that is not there is only found out when audio is asked for ...
+        let missing = AudioSlot::new(
+            Some("/no/such/audio/package".into()),
+            PathBuf::from("/unused"),
+        );
+        assert!(missing.opened().is_none());
+        // ... and the failure is not kept: the next clip tries again.
+        assert!(missing.get().is_err());
+        assert!(missing.get().is_err());
+        assert!(missing.opened().is_none());
+    }
+
+    #[test]
     fn an_audio_package_adds_the_audio_tower_to_the_defaults() {
         let with_package = AneMultimodalOptions {
+            id: "/some/other/package".into(),
             audio_package: Some("/some/package".into()),
             ..options()
         };
@@ -1354,15 +1457,33 @@ mod tests {
             audios: vec![media.clone()],
             ..Default::default()
         };
-        assert!(embedder
+        // Audio is served by default too (the pinned package opens on the first clip) ...
+        assert!(embedder.check(&audio).is_ok());
+        // ... refused by name when its tower was left out ...
+        let no_audio = AneMultimodalEmbedder::new(AneMultimodalOptions {
+            modalities: Some(vec![Modality::Text, Modality::Image, Modality::Video]),
+            ..options()
+        })
+        .unwrap();
+        assert!(no_audio
             .check(&audio)
             .unwrap_err()
             .to_string()
             .contains("audio"));
-        // With an audio package the same input is served.
+        // ... and, for a package with none pinned, served only from a package given.
+        let other = AneMultimodalOptions {
+            id: "/some/other/package".into(),
+            ..options()
+        };
+        let without = AneMultimodalEmbedder::new(other.clone()).unwrap();
+        assert!(without
+            .check(&audio)
+            .unwrap_err()
+            .to_string()
+            .contains("audio"));
         let with_audio = AneMultimodalEmbedder::new(AneMultimodalOptions {
             audio_package: Some("/not/read/until/first/use".into()),
-            ..options()
+            ..other
         })
         .unwrap();
         assert!(with_audio.check(&audio).is_ok());
