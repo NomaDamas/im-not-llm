@@ -93,7 +93,7 @@ struct ServeArgs {
     /// Hub repo id or local directory to serve.
     #[arg(long)]
     model: Option<String>,
-    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, text models with a package; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
+    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, models with a package: text, and with `--multimodal` text and images; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
     #[arg(long)]
     device: Option<String>,
     /// `auto`, `f32`, `f16` or `bf16`.
@@ -114,8 +114,9 @@ struct ServeArgs {
     #[arg(long)]
     late: bool,
     /// With `--multimodal`: the towers to load, comma-separated from `text`,
-    /// `image`, `video` and `audio` (default: every tower the checkpoint has).
-    /// A modality left out is not loaded and is refused with 422.
+    /// `image`, `video` and `audio` (default: every tower the checkpoint has;
+    /// on `--device ane` the package has `text` and `image`). A modality left
+    /// out is not loaded and is refused with 422.
     #[arg(long, value_delimiter = ',', requires = "multimodal")]
     modalities: Option<Vec<String>>,
 }
@@ -149,7 +150,7 @@ struct DiscoverArgs {
     /// dtype and kind need not be repeated: the server is found by model.
     #[arg(long)]
     model: Option<String>,
-    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, text models with a package; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
+    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, models with a package: text, and with `--multimodal` text and images; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
     #[arg(long)]
     device: Option<String>,
     /// `auto`, `f32`, `f16` or `bf16`.
