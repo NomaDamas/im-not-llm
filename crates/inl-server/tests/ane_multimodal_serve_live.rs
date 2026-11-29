@@ -1,0 +1,303 @@
+//! `inl serve --multimodal --device ane`, end to end: the real `inl` binary
+//! serving EmbeddingGemma 2 text and images from the Apple Neural Engine,
+//! checked over HTTP against the fp32 Hugging Face references of `inl-vision`
+//! (`inl-vision/tests/fixtures/embeddinggemma2/golden_vision.json`).
+//!
+//! The first start downloads the package and compiles it for the Neural
+//! Engine (minutes); run with
+//! `cargo test --release -p inl-server --test ane_multimodal_serve_live -- --ignored --nocapture --test-threads=1`.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+use base64::Engine as _;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const MIN_COSINE: f32 = 0.999;
+
+#[derive(Deserialize)]
+struct ImageGolden {
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct TextImageGolden {
+    text: String,
+    image: String,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct QueryGolden {
+    text: String,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct Golden {
+    images: Vec<ImageGolden>,
+    text_image: TextImageGolden,
+    query: QueryGolden,
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../inl-vision/tests/fixtures/embeddinggemma2")
+}
+
+fn golden() -> Golden {
+    serde_json::from_slice(&std::fs::read(fixtures().join("golden_vision.json")).unwrap()).unwrap()
+}
+
+fn image_b64(name: &str) -> String {
+    base64::engine::general_purpose::STANDARD
+        .encode(std::fs::read(fixtures().join(format!("{name}.png"))).unwrap())
+}
+
+fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
+    let norm = |v: &[f32]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    dot / (norm(a) * norm(b))
+}
+
+struct Server {
+    child: Child,
+    base: String,
+    client: reqwest::Client,
+    _state: tempfile::TempDir,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start `inl serve --multimodal --device ane` and wait until it answers
+/// `/health` with status ok (the first start compiles the package).
+async fn start(extra: &[&str]) -> Server {
+    let state = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_inl"))
+        .args([
+            "serve",
+            "--multimodal",
+            "--device",
+            "ane",
+            "--idle-timeout",
+            "0",
+        ])
+        .args(extra)
+        .arg("--state-dir")
+        .arg(state.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .unwrap();
+    let mut server = Server {
+        child,
+        base: String::new(),
+        client,
+        _state: state,
+    };
+    let started = Instant::now();
+    loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(1800),
+            "the server did not become ready in 30 minutes"
+        );
+        if let Some(status) = server.child.try_wait().unwrap() {
+            panic!("inl serve exited early: {status}");
+        }
+        if let Ok(port) = std::fs::read_to_string(server._state.path().join("port")) {
+            let base = format!("http://127.0.0.1:{}", port.trim());
+            if let Ok(response) = server.client.get(format!("{base}/health")).send().await {
+                if let Ok(health) = response.json::<Value>().await {
+                    if health["status"] == "ok" && health["loaded"] == true {
+                        eprintln!("ready in {:.1}s", started.elapsed().as_secs_f32());
+                        server.base = base;
+                        return server;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+impl Server {
+    async fn post(&self, path: &str, body: Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn health(&self) -> Value {
+        self.client
+            .get(format!("{}/health", self.base))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+}
+
+fn vectors(body: &Value) -> Vec<Vec<f32>> {
+    body["data"]
+        .as_array()
+        .or_else(|| body["embeddings"].as_array())
+        .unwrap_or_else(|| panic!("no embeddings in {body}"))
+        .iter()
+        .map(|row| {
+            let values = row.get("embedding").unwrap_or(row);
+            values
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap() as f32)
+                .collect()
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
+async fn health_reports_the_neural_engine_text_and_image_towers() {
+    let server = start(&[]).await;
+    let health = server.health().await;
+    eprintln!("{health}");
+    assert_eq!(health["kind"], "multimodal");
+    assert_eq!(health["device"], "ane");
+    assert_eq!(health["dtype"], "f16");
+    assert_eq!(health["dimension"], 768);
+    assert_eq!(health["model_id"], "google/embeddinggemma-2");
+    assert_eq!(health["modalities"], json!(["text", "image"]));
+}
+
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
+async fn images_text_and_both_over_http_match_the_fp32_reference() {
+    let golden = golden();
+    let server = start(&[]).await;
+
+    // OpenAI protocol: one input per item, an image item is an image input.
+    let (status, body) = server
+        .post(
+            "/v1/embeddings",
+            json!({"input": [
+                {"type": "image", "data": image_b64("img_a")},
+                {"type": "image", "data": image_b64("img_b")},
+                golden.query.text,
+            ]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let rows = vectors(&body);
+    assert_eq!(rows.len(), 3);
+    for (row, reference) in rows.iter().zip([
+        &golden.images[0].embedding,
+        &golden.images[1].embedding,
+        &golden.query.embedding,
+    ]) {
+        let cos = cosine(row, reference);
+        eprintln!("/v1/embeddings: cosine {cos:.6}");
+        assert!(cos >= MIN_COSINE, "cosine {cos}");
+    }
+
+    // The multimodal route: text with an image placeholder and its image.
+    let (status, body) = server
+        .post(
+            "/embed_multimodal",
+            json!({"inputs": [{
+                "text": golden.text_image.text,
+                "images": [image_b64(&golden.text_image.image)],
+            }]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let cos = cosine(&vectors(&body)[0], &golden.text_image.embedding);
+    eprintln!("/embed_multimodal text + image: cosine {cos:.6}");
+    assert!(cos >= MIN_COSINE, "cosine {cos}");
+}
+
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
+async fn video_audio_and_bad_images_are_refused_with_a_message_and_the_server_stays_up() {
+    let server = start(&[]).await;
+    for kind in ["video", "audio"] {
+        let (status, body) = server
+            .post(
+                "/v1/embeddings",
+                json!({"input": [{"type": kind, "data": base64::engine::general_purpose::STANDARD.encode([0u8, 1, 2])}]}),
+            )
+            .await;
+        assert!((400..500).contains(&status), "{kind}: {status} {body}");
+        assert!(
+            body.to_string().to_lowercase().contains(kind),
+            "{kind}: {body}"
+        );
+    }
+    let (status, body) = server
+        .post(
+            "/v1/embeddings",
+            json!({"input": [{"type": "image", "data": base64::engine::general_purpose::STANDARD.encode(b"not an image")}]}),
+        )
+        .await;
+    assert!((400..500).contains(&status), "{status} {body}");
+    // Still serving.
+    let (status, body) = server
+        .post("/v1/embeddings", json!({"input": "still up?"}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(vectors(&body)[0].len(), 768);
+}
+
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
+async fn unloading_the_weights_keeps_the_process_and_the_next_request_reloads() {
+    let golden = golden();
+    let server = start(&[]).await;
+    let request = json!({"input": [{"type": "image", "data": image_b64("img_a")}]});
+    let (_, before) = server.post("/v1/embeddings", request.clone()).await;
+    let (status, _) = server.post("/admin/unload", json!({})).await;
+    assert!(status < 300, "unload: {status}");
+    assert_eq!(server.health().await["loaded"], false);
+    let (status, after) = server.post("/v1/embeddings", request).await;
+    assert_eq!(status, 200, "{after}");
+    let (a, b) = (&vectors(&before)[0], &vectors(&after)[0]);
+    assert!(cosine(a, b) >= 0.99999);
+    assert!(cosine(b, &golden.images[0].embedding) >= MIN_COSINE);
+}
+
+#[tokio::test]
+#[ignore = "runs the real binary: refuses before loading anything"]
+async fn serving_the_video_or_audio_tower_on_the_neural_engine_fails_at_start() {
+    for tower in ["video", "audio"] {
+        let state = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_inl"))
+            .args(["serve", "--multimodal", "--device", "ane", "--modalities"])
+            .arg(format!("text,{tower}"))
+            .arg("--state-dir")
+            .arg(state.path())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{tower}: started");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(tower), "{tower}: {stderr}");
+        assert!(stderr.contains("Neural Engine"), "{tower}: {stderr}");
+    }
+}

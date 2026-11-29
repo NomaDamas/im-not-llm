@@ -48,6 +48,7 @@ kernel compatibility patch described in `docs/DEVICES.md`.
 | `nlpai-lab/KURE-Sparse-nano` | `inl-sparse` | 36282-term sparse | f32 on every device (f16 changes which terms clear the threshold) |
 | `nlpai-lab/KURE-Sparse-nano` (`--device ane`, the default on Apple silicon) | `inl-ane` | 36282-term sparse | Apple Neural Engine, fp16 Core ML package (below) |
 | `google/embeddinggemma-2` (image, video, audio, interleaved) | `inl-vision` | 768-d dense, same space as the text tower | f32 or bf16 (bf16 on a GPU only); never f16 |
+| `google/embeddinggemma-2` (text and image, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML package (below); no video or audio tower |
 | `perplexity-ai/pplx-embed-v2-late-0.6b` | `inl-late` | one 128-d vector per token | f32 by default; bf16 is faster but less exact |
 
 Every model is checked against its Hugging Face reference with golden tests
@@ -60,7 +61,7 @@ Every model is checked against its Hugging Face reference with golden tests
 | CPU | all models |
 | Metal (Apple Silicon) | all models; fused attention for the vision tower |
 | CUDA (NVIDIA) | `--features cuda`; Qwen3, EmbeddingGemma 2 text and KURE-Sparse-nano verified on a Blackwell GPU (sm_120). Needs CUDA ≥ 12.9 for Blackwell |
-| Apple Neural Engine | `--device ane`, text with a Core ML package: Qwen3-Embedding-0.6B and KURE-Sparse-nano (the default on Apple silicon), EmbeddingGemma 2 (opt-in) |
+| Apple Neural Engine | `--device ane`, models with a Core ML package: Qwen3-Embedding-0.6B and KURE-Sparse-nano (text, the default on Apple silicon), EmbeddingGemma 2 (text, and with `--multimodal` text and images; opt-in) |
 
 `docs/DEVICES.md` has the exact build commands, environment variables, measured
 throughput and the known problems per machine.
@@ -75,7 +76,7 @@ stays opt-in (this project keeps it out of fp16 unless asked):
 
 | Model | Package | Functions |
 |---|---|---|
-| `google/embeddinggemma-2` | [ANEEmbed](https://github.com/junmo-kim/ANEEmbed)'s [`junmo-k/embeddinggemma-2-ane`](https://huggingface.co/junmo-k/embeddinggemma-2-ane) | 64 to 8192 rows, bidirectional (sliding window above 1280), mean pooling |
+| `google/embeddinggemma-2` | [ANERun](https://github.com/junmo-kim/ANERun)'s [`junmo-k/embeddinggemma-2-ane`](https://huggingface.co/junmo-k/embeddinggemma-2-ane) | text: 64 to 8192 rows, bidirectional (sliding window above 1280), mean pooling; images: `vision_70`, `vision_140`, `vision_280` (70 / 140 / 280 soft tokens from 630 / 1260 / 2520 patches) |
 | `Qwen/Qwen3-Embedding-0.6B` | [`NomaDamas/qwen3-embedding-0.6b-ane`](https://huggingface.co/NomaDamas/qwen3-embedding-0.6b-ane), built by `scripts/ane/build_qwen3.py` | 64 to 2048 rows, causal, last-token pooling |
 | `nlpai-lab/KURE-Sparse-nano` | [`NomaDamas/kure-sparse-nano-ane`](https://huggingface.co/NomaDamas/kure-sparse-nano-ane), built by `scripts/ane/build_modernbert_splade.py` | 64 to 2048 rows, global and 128-token sliding-window attention, SPLADE max pooling (per-block maxima on the ANE, the rest on the host) |
 
@@ -122,6 +123,54 @@ The ANE vectors are within cosine 0.9988 of the fp32 Sentence-Transformers
 reference (the fp32 PyTorch port of the same graph: 1.000000). Query latency is
 1.5x better than Metal, bulk throughput equal, memory 4x smaller.
 
+### Images on the Neural Engine
+
+`inl serve --multimodal --device ane` serves EmbeddingGemma 2 text **and images**
+from the same Core ML package: its vision functions turn an image into soft
+tokens, the host puts them where the `<|image|>` placeholders are, and the
+packed text functions pool the sequence into the same 768-d vector the Metal
+engine returns. It is opt-in, like the text model, and has no video or audio
+tower: `--modalities` may name `text` and `image` only, and a request with
+video or audio is refused with a message.
+
+The package ships three vision functions, for 70, 140 and 280 soft tokens per
+image (630, 1260 and 2520 patches); the default is 280, the reference budget
+(`AneMultimodalOptions::max_soft_tokens` in Rust). The image half (about
+290 MB) is fetched, hashed and compiled only when `image` is served, so a
+text-only caller downloads nothing new. Each vision function is loaded by the
+first image that needs it and runs the package's self-test before it serves:
+a procedural image goes through the function and the projection of its tokens
+must match the Hugging Face fp32 reference (cosine at least 0.999, relative
+error at most 0.05).
+
+Against the fp32 Hugging Face references checked in for `inl-vision`
+(`crates/inl-vision/tests/fixtures/embeddinggemma2`), the Neural Engine
+vectors have cosine 0.99999 for images, 0.99998 for a text with an image in it
+and 0.99998 for the text query; against the Metal f32 engine they agree to
+0.99999, and the query ranks the two images the same way. Measured on an M4
+Max (macOS 26) over `inl serve` `/v1/embeddings`, warm, the text and image
+towers loaded on each device:
+
+| | Neural Engine | Metal f32 |
+|---|---:|---:|
+| one short query | 3.9 ms | 11.5 ms |
+| one image (280 tokens) | 476 ms | 181 ms |
+| 8 images in one request | 3.8 s | 1.4 s |
+| process footprint after load / after the requests | 80 / 373 MB | 3.1 / 2.7 GB |
+| Core ML working memory the process owns (`footprint -w`) | 1.4 GB | none |
+
+Short queries are about 3x faster on the Neural Engine, but its images are
+about 2.6x slower than the M4 Max GPU, so a bulk image index is faster on
+Metal. What the Neural Engine buys is memory and a free GPU: the process
+itself holds a few hundred MB, and the working memory Core ML keeps for the
+functions is, by the package authors' measurements, wired only while they run
+(and about 60 s after) and purgeable under memory pressure (not measured here),
+where Metal keeps its 3 GB of weights resident. With
+`--modalities text` the footprint is 76 / 166 MB (265 MB of working memory)
+against 1.7 / 1.4 GB on Metal. One machine, one OS build: the Neural Engine
+varies by chip, and the package's own self-test is the guard that a different
+macOS build has not miscompiled a function.
+
 ## The daemon
 
 ```sh
@@ -133,6 +182,7 @@ inl serve --sparse                # KURE-Sparse-nano, the sparse default (on the
 inl serve --multimodal            # EmbeddingGemma 2: text + image + video + audio
 inl serve --model perplexity-ai/pplx-embed-v2-late-0.6b   # late interaction: one vector per token
 inl serve --multimodal --modalities text,audio   # load only the towers listed
+inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images on the Neural Engine (no video or audio)
 inl serve --model <repo-or-dir> --device cuda --dtype bf16
 inl serve --model google/embeddinggemma-2 --device ane   # opt in: EmbeddingGemma 2 on the Apple Neural Engine
 
@@ -263,7 +313,7 @@ after a timeout every later call in that process fails fast: restart the process
 ```
 crates/inl-core     device/dtype selection, Hugging Face hub client, attention, deadlines, engine traits
 crates/inl-text     Qwen3-Embedding, EmbeddingGemma 2 text
-crates/inl-ane      dense and sparse text on the Apple Neural Engine (Core ML packages)
+crates/inl-ane      dense and sparse text, and EmbeddingGemma 2 images, on the Apple Neural Engine (Core ML packages)
 crates/inl-sparse   ModernBERT + SPLADE pooling (KURE-Sparse-nano)
 crates/inl-late     Qwen3.5 text tower + multi-vector heads (pplx-embed-v2-late)
 crates/inl-vision   EmbeddingGemma 2 vision + audio towers, image/video/audio preprocessing, multimodal merge

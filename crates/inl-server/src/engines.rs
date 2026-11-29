@@ -216,9 +216,12 @@ pub fn effective_device(kind: EngineKind, args: &EngineArgs) -> Option<String> {
 }
 
 fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engine> {
-    if !matches!(kind, EngineKind::Dense | EngineKind::Sparse) {
+    if !matches!(
+        kind,
+        EngineKind::Dense | EngineKind::Sparse | EngineKind::Multimodal
+    ) {
         return Err(InlError::Config(format!(
-            "--device {ANE_DEVICE} serves dense and sparse text embeddings only, not {}",
+            "--device {ANE_DEVICE} serves dense, sparse and multimodal (text and image) embeddings only, not {}",
             kind.as_str()
         )));
     }
@@ -229,6 +232,23 @@ fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engin
     }
     #[cfg(target_os = "macos")]
     {
+        if kind == EngineKind::Multimodal {
+            // The package has a text and an image tower; `AneMultimodalOptions`
+            // refuses `video` and `audio` by name.
+            let options = inl_ane::AneMultimodalOptions {
+                id: model,
+                cache_dir: args.cache_dir.clone(),
+                modalities: args
+                    .modalities
+                    .as_deref()
+                    .map(inl_core::Modality::parse_list)
+                    .transpose()?,
+                ..inl_ane::AneMultimodalOptions::default()
+            };
+            return Ok(Engine::multimodal(Arc::new(
+                inl_ane::AneMultimodalEmbedder::new(options)?,
+            )));
+        }
         let options = inl_ane::AneOptions {
             id: model,
             cache_dir: args.cache_dir.clone(),
@@ -336,17 +356,59 @@ mod tests {
     }
 
     #[test]
-    fn the_neural_engine_runs_its_fp16_text_graphs_and_nothing_else() {
-        for kind in [EngineKind::Dense, EngineKind::Sparse] {
+    fn the_neural_engine_runs_its_fp16_graphs_and_nothing_else() {
+        for kind in [
+            EngineKind::Dense,
+            EngineKind::Sparse,
+            EngineKind::Multimodal,
+        ] {
             let error = ane(kind, Some("f32")).err().unwrap();
             assert!(error.to_string().contains("f16"), "{kind:?}: {error}");
         }
-        for kind in [EngineKind::Multimodal, EngineKind::Late] {
-            let error = ane(kind, None).err().unwrap();
-            assert!(
-                error.to_string().contains("dense and sparse"),
-                "{kind:?}: {error}"
-            );
+        let error = ane(EngineKind::Late, None).err().unwrap();
+        assert!(
+            error.to_string().contains("dense, sparse and multimodal"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_serves_multimodal_text_and_images() {
+        let engine = ane(EngineKind::Multimodal, None).unwrap();
+        assert_eq!(engine.kind(), EngineKind::Multimodal);
+        // Naming the towers is fine as long as each is one the package has.
+        let towers = |names: &[&str]| {
+            build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: Some("ane".into()),
+                    modalities: Some(names.iter().map(|n| n.to_string()).collect()),
+                    ..EngineArgs::default()
+                },
+            )
+        };
+        assert!(towers(&["text", "image"]).is_ok());
+        assert!(towers(&["text"]).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_refuses_the_video_and_audio_towers_it_does_not_have() {
+        for tower in ["video", "audio"] {
+            let error = build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: Some("ane".into()),
+                    modalities: Some(vec!["text".into(), tower.into()]),
+                    ..EngineArgs::default()
+                },
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains(tower), "{error}");
+            assert!(error.contains("Neural Engine"), "{error}");
         }
     }
 
