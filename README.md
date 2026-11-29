@@ -15,9 +15,9 @@ Use it two ways, both backed by the same engines:
 ## Install
 
 ```sh
-cargo install inl-server --version 0.3.4 --locked
+cargo install inl-server --version 0.4.0 --locked
 # NVIDIA host with the CUDA toolkit installed:
-cargo install inl-server --version 0.3.4 --locked --features cuda
+cargo install inl-server --version 0.4.0 --locked --features cuda
 ```
 
 For Rust applications:

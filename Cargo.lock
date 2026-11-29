@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "inl-ane"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "half",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "inl-server"
-version = "0.3.4"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "axum",
