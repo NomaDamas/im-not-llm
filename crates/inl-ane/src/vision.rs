@@ -44,6 +44,15 @@ pub(crate) const VIDEO_PLACEHOLDER: &str = "<|video|>";
 pub(crate) const VIDEO_PLACEHOLDER_ID: u32 = 258884;
 /// Frames the reference processor keeps of a video at most.
 pub(crate) const REFERENCE_MAX_FRAMES: usize = 32;
+/// `<|audio|>`: the placeholder a text puts where an audio clip goes.
+pub(crate) const AUDIO_PLACEHOLDER: &str = "<|audio|>";
+/// `<|audio>` and `<audio|>` bracket a clip's block of soft tokens.
+pub(crate) const AUDIO_OPEN: &str = "<|audio>";
+pub(crate) const AUDIO_CLOSE: &str = "<audio|>";
+/// Their token ids, as `manifest.json` → `special_tokens` names them.
+pub(crate) const AUDIO_PLACEHOLDER_ID: u32 = 258881;
+pub(crate) const AUDIO_OPEN_ID: u32 = 256000;
+pub(crate) const AUDIO_CLOSE_ID: u32 = 258883;
 
 /// `manifest.json` → `vision`.
 #[derive(Debug, Clone, Deserialize)]
@@ -269,64 +278,107 @@ pub(crate) fn feed(
     })
 }
 
-/// One frame's or image's block: its opening token, one placeholder per soft
-/// token and its closing token (a video frame is bracketed like an image).
-fn block(placeholder: &str, tokens: usize) -> String {
-    format!("{IMAGE_OPEN}{}{IMAGE_CLOSE}", placeholder.repeat(tokens))
+/// An image's, a video frame's or an audio clip's block: its opening token, one
+/// placeholder per soft token and its closing token.
+fn block(open: &str, placeholder: &str, tokens: usize, close: &str) -> String {
+    format!("{open}{}{close}", placeholder.repeat(tokens))
 }
 
-/// `text` with each `<|image|>` replaced by its image's block and each
-/// `<|video|>` by the blocks of its frames, the way the reference processor
-/// expands them. `images[i]` is image i's soft-token count and `videos[v][f]`
-/// that of frame f of video v; each kind is consumed in text order.
-pub(crate) fn expand_placeholders(
-    text: &str,
-    images: &[usize],
-    videos: &[Vec<usize>],
-) -> Result<String> {
+/// How many soft tokens each piece of media of one input produced: `images[i]`
+/// for image i, `videos[v][f]` for frame f of video v, `audios[a]` for clip a.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Counts {
+    pub images: Vec<usize>,
+    pub videos: Vec<Vec<usize>>,
+    pub audios: Vec<usize>,
+}
+
+impl Counts {
+    #[cfg(test)]
+    pub(crate) fn images(images: &[usize]) -> Self {
+        Self {
+            images: images.to_vec(),
+            ..Self::default()
+        }
+    }
+}
+
+/// The soft-token rows of one input's media, each kind back to back in placeholder
+/// order (`[n, hidden]`, as the vision and audio functions produced them).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Rows {
+    pub images: Vec<f16>,
+    pub videos: Vec<f16>,
+    pub audios: Vec<f16>,
+}
+
+/// `text` with each `<|image|>` replaced by its image's block, each `<|video|>`
+/// by the blocks of its frames (bracketed like images) and each `<|audio|>` by its
+/// clip's block, the way the reference processor expands them; each kind is
+/// consumed in text order.
+pub(crate) fn expand_placeholders(text: &str, counts: &Counts) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut remaining = text;
-    let (mut used_images, mut used_videos) = (0, 0);
+    let (mut images, mut videos, mut audios) = (0, 0, 0);
     loop {
         let next = [
-            (remaining.find(IMAGE_PLACEHOLDER), false),
-            (remaining.find(VIDEO_PLACEHOLDER), true),
+            (remaining.find(IMAGE_PLACEHOLDER), 0),
+            (remaining.find(VIDEO_PLACEHOLDER), 1),
+            (remaining.find(AUDIO_PLACEHOLDER), 2),
         ]
         .into_iter()
-        .filter_map(|(position, video)| position.map(|position| (position, video)))
+        .filter_map(|(position, kind)| position.map(|position| (position, kind)))
         .min();
-        let Some((position, video)) = next else {
+        let Some((position, kind)) = next else {
             out.push_str(remaining);
             break;
         };
         out.push_str(&remaining[..position]);
-        if video {
-            let frames = videos.get(used_videos).ok_or_else(|| {
-                InlError::InvalidInput(format!(
-                    "text has more {VIDEO_PLACEHOLDER} placeholders than videos ({})",
-                    videos.len()
-                ))
-            })?;
-            for &tokens in frames {
-                out.push_str(&block(VIDEO_PLACEHOLDER, tokens));
+        let too_many = |placeholder: &str, available: usize, what: &str| {
+            InlError::InvalidInput(format!(
+                "text has more {placeholder} placeholders than {what} ({available})"
+            ))
+        };
+        match kind {
+            0 => {
+                let tokens = counts
+                    .images
+                    .get(images)
+                    .ok_or_else(|| too_many(IMAGE_PLACEHOLDER, counts.images.len(), "images"))?;
+                out.push_str(&block(IMAGE_OPEN, IMAGE_PLACEHOLDER, *tokens, IMAGE_CLOSE));
+                images += 1;
+                remaining = &remaining[position + IMAGE_PLACEHOLDER.len()..];
             }
-            used_videos += 1;
-            remaining = &remaining[position + VIDEO_PLACEHOLDER.len()..];
-        } else {
-            let tokens = images.get(used_images).ok_or_else(|| {
-                InlError::InvalidInput(format!(
-                    "text has more {IMAGE_PLACEHOLDER} placeholders than images ({})",
-                    images.len()
-                ))
-            })?;
-            out.push_str(&block(IMAGE_PLACEHOLDER, *tokens));
-            used_images += 1;
-            remaining = &remaining[position + IMAGE_PLACEHOLDER.len()..];
+            1 => {
+                let frames = counts
+                    .videos
+                    .get(videos)
+                    .ok_or_else(|| too_many(VIDEO_PLACEHOLDER, counts.videos.len(), "videos"))?;
+                for &tokens in frames {
+                    out.push_str(&block(IMAGE_OPEN, VIDEO_PLACEHOLDER, tokens, IMAGE_CLOSE));
+                }
+                videos += 1;
+                remaining = &remaining[position + VIDEO_PLACEHOLDER.len()..];
+            }
+            _ => {
+                let tokens = counts.audios.get(audios).ok_or_else(|| {
+                    too_many(AUDIO_PLACEHOLDER, counts.audios.len(), "audio clips")
+                })?;
+                out.push_str(&block(AUDIO_OPEN, AUDIO_PLACEHOLDER, *tokens, AUDIO_CLOSE));
+                audios += 1;
+                remaining = &remaining[position + AUDIO_PLACEHOLDER.len()..];
+            }
         }
     }
     for (placeholder, used, available, what) in [
-        (IMAGE_PLACEHOLDER, used_images, images.len(), "images"),
-        (VIDEO_PLACEHOLDER, used_videos, videos.len(), "videos"),
+        (IMAGE_PLACEHOLDER, images, counts.images.len(), "images"),
+        (VIDEO_PLACEHOLDER, videos, counts.videos.len(), "videos"),
+        (
+            AUDIO_PLACEHOLDER,
+            audios,
+            counts.audios.len(),
+            "audio clips",
+        ),
     ] {
         if used != available {
             return Err(InlError::InvalidInput(format!(
@@ -338,10 +390,12 @@ pub(crate) fn expand_placeholders(
 }
 
 /// The text of an input that has media and no text: one placeholder per image,
-/// then one per video, joined with spaces (what the reference joins).
-pub(crate) fn placeholders_only(images: usize, videos: usize) -> String {
+/// then per video, then per audio clip, joined with spaces (what the reference
+/// joins).
+pub(crate) fn placeholders_only(images: usize, videos: usize, audios: usize) -> String {
     std::iter::repeat_n(IMAGE_PLACEHOLDER, images)
         .chain(std::iter::repeat_n(VIDEO_PLACEHOLDER, videos))
+        .chain(std::iter::repeat_n(AUDIO_PLACEHOLDER, audios))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -353,50 +407,45 @@ pub(crate) fn video_frame_limit(max_length: usize, budget: usize) -> usize {
 }
 
 /// The `inputs_embeds` rows of `ids`: token rows from `table` (already scaled
-/// by the package's `sqrt(512)`), and where an id is the image or video
-/// placeholder the next soft-token row of `images` or `videos` (each
-/// `[n, hidden]`, used as the vision function produced them, not scaled again).
-pub(crate) fn assemble_rows(
-    table: &TokenTable,
-    ids: &[u32],
-    images: &[f16],
-    videos: &[f16],
-) -> Result<Vec<f16>> {
+/// by the package's `sqrt(512)`), and where an id is the image, video or audio
+/// placeholder the next soft-token row of that kind in `rows`, used as the
+/// vision and audio functions produced them (not scaled again).
+pub(crate) fn assemble_rows(table: &TokenTable, ids: &[u32], rows: &Rows) -> Result<Vec<f16>> {
     let hidden = table.hidden();
-    let rows_of = |soft: &[f16], placeholder_id: u32, name: &str| -> Result<usize> {
+    let check = |soft: &[f16], placeholder_id: u32, name: &str| -> Result<()> {
         if !soft.len().is_multiple_of(hidden) {
             return Err(InlError::InvalidInput(format!(
                 "{} {name} soft-token values are not a whole number of {hidden}-wide rows",
                 soft.len()
             )));
         }
-        let rows = soft.len() / hidden;
+        let available = soft.len() / hidden;
         let seen = ids.iter().filter(|&&id| id == placeholder_id).count();
-        if seen != rows {
+        if seen != available {
             return Err(InlError::InvalidInput(format!(
-                "text has {seen} {name} placeholders but the media produced {rows} soft tokens"
+                "text has {seen} {name} placeholders but the media produced {available} soft tokens"
             )));
         }
-        Ok(rows)
+        Ok(())
     };
-    rows_of(images, IMAGE_PLACEHOLDER_ID, IMAGE_PLACEHOLDER)?;
-    rows_of(videos, VIDEO_PLACEHOLDER_ID, VIDEO_PLACEHOLDER)?;
-    let mut rows = vec![f16::ZERO; ids.len() * hidden];
-    let (mut next_image, mut next_video) = (0, 0);
-    for (&id, row) in ids.iter().zip(rows.chunks_exact_mut(hidden)) {
+    check(&rows.images, IMAGE_PLACEHOLDER_ID, IMAGE_PLACEHOLDER)?;
+    check(&rows.videos, VIDEO_PLACEHOLDER_ID, VIDEO_PLACEHOLDER)?;
+    check(&rows.audios, AUDIO_PLACEHOLDER_ID, AUDIO_PLACEHOLDER)?;
+    let mut out = vec![f16::ZERO; ids.len() * hidden];
+    let (mut next_image, mut next_video, mut next_audio) = (0, 0, 0);
+    for (&id, row) in ids.iter().zip(out.chunks_exact_mut(hidden)) {
+        let take = |soft: &[f16], next: &mut usize, row: &mut [f16]| {
+            row.copy_from_slice(&soft[*next * hidden..(*next + 1) * hidden]);
+            *next += 1;
+        };
         match id {
-            IMAGE_PLACEHOLDER_ID => {
-                row.copy_from_slice(&images[next_image * hidden..(next_image + 1) * hidden]);
-                next_image += 1;
-            }
-            VIDEO_PLACEHOLDER_ID => {
-                row.copy_from_slice(&videos[next_video * hidden..(next_video + 1) * hidden]);
-                next_video += 1;
-            }
+            IMAGE_PLACEHOLDER_ID => take(&rows.images, &mut next_image, row),
+            VIDEO_PLACEHOLDER_ID => take(&rows.videos, &mut next_video, row),
+            AUDIO_PLACEHOLDER_ID => take(&rows.audios, &mut next_audio, row),
             _ => table.gather(std::slice::from_ref(&id), row)?,
         }
     }
-    Ok(rows)
+    Ok(out)
 }
 
 /// The package self-test's procedural image of `gx x gy` patches for
@@ -629,7 +678,8 @@ mod tests {
 
     #[test]
     fn each_placeholder_becomes_its_images_block_in_order() {
-        let expanded = expand_placeholders("a <|image|> b <|image|> c", &[2, 3], &[]).unwrap();
+        let expanded =
+            expand_placeholders("a <|image|> b <|image|> c", &Counts::images(&[2, 3])).unwrap();
         assert_eq!(
             expanded,
             "a <|image><|image|><|image|><image|> b <|image><|image|><|image|><|image|><image|> c"
@@ -638,15 +688,18 @@ mod tests {
 
     #[test]
     fn a_placeholder_without_an_image_or_an_image_without_one_is_an_error() {
-        assert!(expand_placeholders("<|image|> <|image|>", &[1], &[]).is_err());
-        assert!(expand_placeholders("no placeholder", &[1], &[]).is_err());
-        assert_eq!(expand_placeholders("plain", &[], &[]).unwrap(), "plain");
+        assert!(expand_placeholders("<|image|> <|image|>", &Counts::images(&[1])).is_err());
+        assert!(expand_placeholders("no placeholder", &Counts::images(&[1])).is_err());
+        assert_eq!(
+            expand_placeholders("plain", &Counts::default()).unwrap(),
+            "plain"
+        );
     }
 
     #[test]
     fn an_input_with_images_and_no_text_is_its_placeholders_joined_by_spaces() {
-        assert_eq!(placeholders_only(1, 0), "<|image|>");
-        assert_eq!(placeholders_only(3, 0), "<|image|> <|image|> <|image|>");
+        assert_eq!(placeholders_only(1, 0, 0), "<|image|>");
+        assert_eq!(placeholders_only(3, 0, 0), "<|image|> <|image|> <|image|>");
     }
 
     fn token_table(dir: &Path, rows: usize, hidden: usize, scale: f32) -> TokenTable {
@@ -674,20 +727,51 @@ mod tests {
             .iter()
             .map(|&v| f16::from_f32(v))
             .collect();
-        let rows = assemble_rows(&table, &ids, &soft, &[]).unwrap();
+        let rows = assemble_rows(
+            &table,
+            &ids,
+            &Rows {
+                images: soft.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let got: Vec<f32> = rows.iter().map(|v| v.to_f32()).collect();
         // id 0 -> row value 1 * 4; id 2 -> row value 3 * 4; soft rows verbatim.
         assert_eq!(got, [4.0, 4.0, 10.0, 11.0, 20.0, 21.0, 12.0, 12.0]);
         // One soft row short, or one too many, is an error.
-        assert!(assemble_rows(&table, &ids, &soft[..2], &[]).is_err());
+        assert!(assemble_rows(
+            &table,
+            &ids,
+            &Rows {
+                images: soft[..2].to_vec(),
+                ..Default::default()
+            }
+        )
+        .is_err());
         ids.push(IMAGE_PLACEHOLDER_ID);
-        assert!(assemble_rows(&table, &ids, &soft, &[]).is_err());
+        assert!(assemble_rows(
+            &table,
+            &ids,
+            &Rows {
+                images: soft.clone(),
+                ..Default::default()
+            }
+        )
+        .is_err());
     }
 
     #[test]
     fn a_video_placeholder_becomes_one_image_style_block_per_frame_in_order() {
         // Each frame is bracketed like an image but holds video placeholders.
-        let expanded = expand_placeholders("a <|video|> b", &[], &[vec![2, 1]]).unwrap();
+        let expanded = expand_placeholders(
+            "a <|video|> b",
+            &Counts {
+                videos: vec![vec![2, 1]],
+                ..Default::default()
+            },
+        )
+        .unwrap();
         assert_eq!(
             expanded,
             "a <|image><|video|><|video|><image|><|image><|video|><image|> b"
@@ -698,8 +782,11 @@ mod tests {
     fn images_and_videos_consume_their_own_lists_in_text_order() {
         let expanded = expand_placeholders(
             "<|video|> then <|image|> then <|video|>",
-            &[1],
-            &[vec![1], vec![2]],
+            &Counts {
+                images: vec![1],
+                videos: vec![vec![1], vec![2]],
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(
@@ -710,15 +797,19 @@ mod tests {
 
     #[test]
     fn video_placeholders_and_videos_must_match_each_other() {
-        assert!(expand_placeholders("<|video|>", &[], &[]).is_err());
-        assert!(expand_placeholders("no placeholder", &[], &[vec![1]]).is_err());
-        assert!(expand_placeholders("<|video|> <|video|>", &[], &[vec![1]]).is_err());
+        let one_video = Counts {
+            videos: vec![vec![1]],
+            ..Default::default()
+        };
+        assert!(expand_placeholders("<|video|>", &Counts::default()).is_err());
+        assert!(expand_placeholders("no placeholder", &one_video).is_err());
+        assert!(expand_placeholders("<|video|> <|video|>", &one_video).is_err());
     }
 
     #[test]
     fn an_input_with_media_and_no_text_lists_images_then_videos() {
-        assert_eq!(placeholders_only(0, 1), "<|video|>");
-        assert_eq!(placeholders_only(1, 2), "<|image|> <|video|> <|video|>");
+        assert_eq!(placeholders_only(0, 1, 0), "<|video|>");
+        assert_eq!(placeholders_only(1, 2, 0), "<|image|> <|video|> <|video|>");
     }
 
     #[test]
@@ -735,19 +826,27 @@ mod tests {
             VIDEO_PLACEHOLDER_ID,
             2,
         ];
-        let got = assemble_rows(
-            &table,
-            &ids,
-            &soft(&[7.0, 7.5]),
-            &soft(&[1.0, 1.5, 2.0, 2.5]),
-        )
-        .unwrap();
+        let both = Rows {
+            images: soft(&[7.0, 7.5]),
+            videos: soft(&[1.0, 1.5, 2.0, 2.5]),
+            ..Default::default()
+        };
+        let got = assemble_rows(&table, &ids, &both).unwrap();
         let got: Vec<f32> = got.iter().map(|v| v.to_f32()).collect();
         // video rows in order around the image row; token rows scaled.
         assert_eq!(got, [4.0, 4.0, 1.0, 1.5, 7.0, 7.5, 2.0, 2.5, 12.0, 12.0]);
         // A short pool of either kind is an error, not a silent reuse.
-        assert!(assemble_rows(&table, &ids, &soft(&[7.0, 7.5]), &soft(&[1.0, 1.5])).is_err());
-        assert!(assemble_rows(&table, &ids, &[], &soft(&[1.0, 1.5, 2.0, 2.5])).is_err());
+        let short = Rows {
+            images: soft(&[7.0, 7.5]),
+            videos: soft(&[1.0, 1.5]),
+            ..Default::default()
+        };
+        assert!(assemble_rows(&table, &ids, &short).is_err());
+        let no_images = Rows {
+            videos: soft(&[1.0, 1.5, 2.0, 2.5]),
+            ..Default::default()
+        };
+        assert!(assemble_rows(&table, &ids, &no_images).is_err());
     }
 
     #[test]
@@ -759,6 +858,76 @@ mod tests {
         assert_eq!(video_frame_limit(300, 140), 2);
         // Never zero.
         assert_eq!(video_frame_limit(10, 280), 1);
+    }
+
+    #[test]
+    fn an_audio_placeholder_becomes_one_audio_block() {
+        // Audio is bracketed by its own start and end tokens.
+        let expanded = expand_placeholders(
+            "a <|audio|> b <|image|>",
+            &Counts {
+                images: vec![1],
+                audios: vec![3],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            expanded,
+            "a <|audio><|audio|><|audio|><|audio|><audio|> b <|image><|image|><image|>"
+        );
+        assert!(expand_placeholders("<|audio|>", &Counts::default()).is_err());
+        assert!(expand_placeholders(
+            "none",
+            &Counts {
+                audios: vec![1],
+                ..Default::default()
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn media_without_text_lists_images_then_videos_then_audio() {
+        assert_eq!(placeholders_only(0, 0, 1), "<|audio|>");
+        assert_eq!(
+            placeholders_only(1, 1, 2),
+            "<|image|> <|video|> <|audio|> <|audio|>"
+        );
+    }
+
+    #[test]
+    fn audio_soft_tokens_fill_the_audio_placeholders_beside_the_other_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let rows = AUDIO_PLACEHOLDER_ID as usize + 1;
+        let table = token_table(dir.path(), rows, 2, 4.0);
+        let soft =
+            |values: &[f32]| -> Vec<f16> { values.iter().map(|&v| f16::from_f32(v)).collect() };
+        let ids = [
+            0u32,
+            AUDIO_PLACEHOLDER_ID,
+            IMAGE_PLACEHOLDER_ID,
+            AUDIO_PLACEHOLDER_ID,
+            2,
+        ];
+        let all = Rows {
+            images: soft(&[7.0, 7.5]),
+            audios: soft(&[1.0, 1.5, 2.0, 2.5]),
+            ..Default::default()
+        };
+        let got: Vec<f32> = assemble_rows(&table, &ids, &all)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_f32())
+            .collect();
+        assert_eq!(got, [4.0, 4.0, 1.0, 1.5, 7.0, 7.5, 2.0, 2.5, 12.0, 12.0]);
+        // One audio row short is an error.
+        let short = Rows {
+            images: soft(&[7.0, 7.5]),
+            audios: soft(&[1.0, 1.5]),
+            ..Default::default()
+        };
+        assert!(assemble_rows(&table, &ids, &short).is_err());
     }
 
     #[test]

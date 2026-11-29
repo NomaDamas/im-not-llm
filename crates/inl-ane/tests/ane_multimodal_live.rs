@@ -511,3 +511,287 @@ async fn a_video_is_refused_by_name_when_its_tower_was_left_out() {
         .to_string();
     assert!(error.contains("video"), "{error}");
 }
+
+#[derive(Deserialize)]
+struct AudioGolden {
+    audio: String,
+    embedding: Vec<f32>,
+    interleaved_text: String,
+    interleaved_embedding: Vec<f32>,
+}
+
+fn audio_golden() -> AudioGolden {
+    serde_json::from_slice(&std::fs::read(fixtures().join("golden_audio.json")).unwrap())
+        .expect("golden_audio.json parses")
+}
+
+/// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
+/// `scripts/ane/build_embeddinggemma2_audio.py`; none is published yet).
+fn audio_package() -> Option<String> {
+    let package = std::env::var("INL_TEST_AUDIO_PACKAGE").ok();
+    if package.is_none() {
+        eprintln!("skipping: set INL_TEST_AUDIO_PACKAGE to a built audio package directory");
+    }
+    package
+}
+
+fn audio_embedder(package: String) -> AneMultimodalEmbedder {
+    AneMultimodalEmbedder::new(AneMultimodalOptions {
+        audio_package: Some(package),
+        ..AneMultimodalOptions::default()
+    })
+    .unwrap()
+}
+
+fn audio_file(name: &str) -> MediaBytes {
+    MediaBytes {
+        bytes: std::fs::read(fixtures().join(name)).unwrap(),
+        mime: None,
+    }
+}
+
+fn audio_only(media: MediaBytes) -> MultimodalInput {
+    MultimodalInput {
+        audios: vec![media],
+        ..Default::default()
+    }
+}
+
+/// `ffmpeg` with arguments; the bytes of its output file, or `None` when it cannot encode.
+fn ffmpeg_make(args: &[&str], extension: &str) -> Option<MediaBytes> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join(format!("out.{extension}"));
+    let ffmpeg = std::env::var("INL_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let status = std::process::Command::new(ffmpeg)
+        .args(["-y", "-loglevel", "error"])
+        .args(args)
+        .arg(&out)
+        .status()
+        .ok()?;
+    status.success().then(|| MediaBytes {
+        bytes: std::fs::read(&out).unwrap(),
+        mime: None,
+    })
+}
+
+fn metal_engine() -> inl_vision::MultimodalEmbedder {
+    inl_vision::MultimodalEmbedder::new(
+        inl_vision::MultimodalOptions::default()
+            .with_id("google/embeddinggemma-2")
+            .with_device(inl_vision::DeviceSpec::parse(Some("metal")).unwrap()),
+    )
+}
+
+fn fixture_wav() -> String {
+    fixtures()
+        .join("audio_clip.wav")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[tokio::test]
+#[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
+async fn an_audio_clip_matches_the_fp32_reference() {
+    let Some(package) = audio_package() else {
+        return;
+    };
+    let golden = audio_golden();
+    let model = audio_embedder(package);
+    let info = model.load().await.unwrap();
+    assert!(info.modalities.contains(&Modality::Audio));
+    let started = std::time::Instant::now();
+    let vectors = model
+        .embed(vec![audio_only(audio_file(&golden.audio))])
+        .await
+        .unwrap();
+    let cos = cosine(&vectors[0], &golden.embedding);
+    eprintln!("audio: cosine {cos:.6} in {:?}", started.elapsed());
+    let norm: f32 = vectors[0].iter().map(|x| x * x).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-3, "norm {norm}");
+    assert!(cos >= MIN_COSINE, "cosine {cos}");
+}
+
+#[tokio::test]
+#[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
+async fn audio_inside_a_text_matches_the_fp32_reference() {
+    let Some(package) = audio_package() else {
+        return;
+    };
+    let golden = audio_golden();
+    let model = audio_embedder(package);
+    let vectors = model
+        .embed(vec![MultimodalInput {
+            text: Some(golden.interleaved_text.clone()),
+            audios: vec![audio_file(&golden.audio)],
+            ..Default::default()
+        }])
+        .await
+        .unwrap();
+    let cos = cosine(&vectors[0], &golden.interleaved_embedding);
+    eprintln!("text + audio: cosine {cos:.6}");
+    assert!(cos >= MIN_COSINE, "cosine {cos}");
+}
+
+/// Compressed formats and a clip past the 30 s cap, against the Metal engine on the very same decoded samples (the
+/// golden is a WAV, so it says nothing of a codec).
+///
+/// Two bars, both set from measurements rather than to pass. The fp16 audio graph is within 0.9998 of the fp32
+/// model on broadband signals (30 s of pink noise over ten seeds: 0.99992 at worst, 0.99997 median; a 128 kbit/s mp3
+/// of the fixture 0.99999) and within 0.999 on a pure tone, its worst case: a 440 Hz sine scores 0.99975 and a
+/// 200 to 4000 Hz chirp 0.99943, because the frames of a tone are alike and the mean pooling has no variety to
+/// average the rounding over. 0.999 is also the bar of the golden checks and of the package's own self-test. (An
+/// earlier 0.9999 bar for noise sat on the edge of that spread: an unseeded clip scored 0.99989 against Metal.)
+#[tokio::test]
+#[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package, ffmpeg and Metal"]
+async fn an_mp3_and_a_clip_past_the_cap_match_the_metal_engine_on_the_same_samples() {
+    let Some(package) = audio_package() else {
+        return;
+    };
+    let wav = fixture_wav();
+    let clips = [
+        (
+            "mp3 128k",
+            0.9998,
+            ffmpeg_make(&["-i", &wav, "-c:a", "libmp3lame", "-b:a", "128k"], "mp3"),
+        ),
+        (
+            "stereo 44.1 kHz mp3",
+            0.9998,
+            ffmpeg_make(
+                &[
+                    "-i",
+                    &wav,
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "192k",
+                ],
+                "mp3",
+            ),
+        ),
+        (
+            "45 s pure-tone mp3 (cut at 30 s)",
+            0.999,
+            ffmpeg_make(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=45",
+                    "-c:a",
+                    "libmp3lame",
+                ],
+                "mp3",
+            ),
+        ),
+        (
+            "45 s noise mp3 (cut at 30 s)",
+            0.9998,
+            ffmpeg_make(
+                &[
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anoisesrc=d=45:c=pink:a=0.2:r=16000:s=7",
+                    "-c:a",
+                    "libmp3lame",
+                ],
+                "mp3",
+            ),
+        ),
+    ];
+    let model = audio_embedder(package);
+    let metal = metal_engine();
+    let mut checked = 0;
+    for (name, bar, clip) in clips {
+        let Some(clip) = clip else {
+            eprintln!("skipping {name}: this ffmpeg cannot encode it");
+            continue;
+        };
+        let ane = model
+            .embed(vec![audio_only(clip.clone())])
+            .await
+            .unwrap()
+            .remove(0);
+        let reference = metal.embed(vec![audio_only(clip)]).await.unwrap().remove(0);
+        let cos = cosine(&ane, &reference);
+        eprintln!("{name}: ane~metal {cos:.6} (bar {bar})");
+        assert!(
+            cos >= bar,
+            "{name}: the Neural Engine differs from Metal: {cos}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "no clip could be encoded");
+}
+
+#[tokio::test]
+#[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package"]
+async fn audio_an_image_a_video_and_a_text_share_one_request_without_changing_each_other() {
+    let Some(package) = audio_package() else {
+        return;
+    };
+    let golden = golden();
+    let model = audio_embedder(package);
+    let wav = || audio_only(audio_file(&audio_golden().audio));
+    let together = model
+        .embed(vec![
+            wav(),
+            image_only("img_a"),
+            text_only(&golden.query.text),
+            MultimodalInput {
+                text: Some("a clip: <|audio|> and a picture: <|image|>".into()),
+                audios: vec![audio_file(&audio_golden().audio)],
+                images: vec![image("img_b")],
+                ..Default::default()
+            },
+        ])
+        .await
+        .unwrap();
+    let alone = [
+        model.embed(vec![wav()]).await.unwrap().remove(0),
+        model
+            .embed(vec![image_only("img_a")])
+            .await
+            .unwrap()
+            .remove(0),
+        model
+            .embed(vec![text_only(&golden.query.text)])
+            .await
+            .unwrap()
+            .remove(0),
+        model
+            .embed(vec![MultimodalInput {
+                text: Some("a clip: <|audio|> and a picture: <|image|>".into()),
+                audios: vec![audio_file(&audio_golden().audio)],
+                images: vec![image("img_b")],
+                ..Default::default()
+            }])
+            .await
+            .unwrap()
+            .remove(0),
+    ];
+    for (row, (packed, single)) in together.iter().zip(&alone).enumerate() {
+        let cos = cosine(packed, single);
+        eprintln!("row {row}: packed vs alone cosine {cos:.6}");
+        assert!(cos >= 0.9999, "row {row}: cosine {cos}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "downloads the package and compiles it for the Neural Engine"]
+async fn an_engine_without_an_audio_package_refuses_audio_by_name() {
+    let model = embedder();
+    model.load().await.unwrap();
+    let error = model
+        .embed(vec![audio_only(audio_file("audio_clip.wav"))])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("audio"), "{error}");
+    assert!(error.contains("audio package"), "{error}");
+}

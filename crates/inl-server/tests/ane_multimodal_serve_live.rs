@@ -58,6 +58,28 @@ fn video_b64(name: &str) -> String {
 }
 
 #[derive(Deserialize)]
+struct AudioGolden {
+    audio: String,
+    embedding: Vec<f32>,
+    interleaved_text: String,
+    interleaved_embedding: Vec<f32>,
+}
+
+fn audio_golden() -> AudioGolden {
+    serde_json::from_slice(&std::fs::read(fixtures().join("golden_audio.json")).unwrap()).unwrap()
+}
+
+/// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
+/// `scripts/ane/build_embeddinggemma2_audio.py`; none is published yet).
+fn audio_package() -> Option<String> {
+    let package = std::env::var("INL_TEST_AUDIO_PACKAGE").ok();
+    if package.is_none() {
+        eprintln!("skipping: set INL_TEST_AUDIO_PACKAGE to a built audio package directory");
+    }
+    package
+}
+
+#[derive(Deserialize)]
 struct Golden {
     images: Vec<ImageGolden>,
     text_image: TextImageGolden,
@@ -320,7 +342,7 @@ async fn serving_the_audio_tower_on_the_neural_engine_fails_at_start() {
         .unwrap();
     assert!(!output.status.success(), "audio: started");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("audio"), "{stderr}");
+    assert!(stderr.contains("audio package"), "{stderr}");
     assert!(stderr.contains("Neural Engine"), "{stderr}");
 }
 
@@ -395,4 +417,53 @@ async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
             );
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package; needs an audio package"]
+async fn audio_over_http_matches_the_fp32_reference_and_health_lists_the_tower() {
+    let Some(package) = audio_package() else {
+        return;
+    };
+    let golden = audio_golden();
+    let server = start(&["--audio-package", &package]).await;
+    let health = server.health().await;
+    assert_eq!(
+        health["modalities"],
+        json!(["text", "image", "video", "audio"])
+    );
+    let wav = base64::engine::general_purpose::STANDARD
+        .encode(std::fs::read(fixtures().join(&golden.audio)).unwrap());
+    let (status, body) = server
+        .post(
+            "/v1/embeddings",
+            json!({"input": [{"type": "audio", "data": wav}]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let cos = cosine(&vectors(&body)[0], &golden.embedding);
+    eprintln!("/v1/embeddings audio: cosine {cos:.6}");
+    assert!(cos >= MIN_COSINE, "cosine {cos}");
+    let (status, body) = server
+        .post(
+            "/embed_multimodal",
+            json!({"inputs": [{"text": golden.interleaved_text, "audios": [wav]}]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let cos = cosine(&vectors(&body)[0], &golden.interleaved_embedding);
+    eprintln!("/embed_multimodal text + audio: cosine {cos:.6}");
+    assert!(cos >= MIN_COSINE, "cosine {cos}");
+    // A clip that is not audio is the client's error, and the server stays up.
+    let (status, body) = server
+        .post(
+            "/v1/embeddings",
+            json!({"input": [{"type": "audio", "data": base64::engine::general_purpose::STANDARD.encode(b"not audio")}]}),
+        )
+        .await;
+    assert!((400..500).contains(&status), "{status} {body}");
+    let (status, _) = server
+        .post("/v1/embeddings", json!({"input": "still up?"}))
+        .await;
+    assert_eq!(status, 200);
 }

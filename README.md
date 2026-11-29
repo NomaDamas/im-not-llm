@@ -48,7 +48,7 @@ kernel compatibility patch described in `docs/DEVICES.md`.
 | `nlpai-lab/KURE-Sparse-nano` | `inl-sparse` | 36282-term sparse | f32 on every device (f16 changes which terms clear the threshold) |
 | `nlpai-lab/KURE-Sparse-nano` (`--device ane`, the default on Apple silicon) | `inl-ane` | 36282-term sparse | Apple Neural Engine, fp16 Core ML package (below) |
 | `google/embeddinggemma-2` (image, video, audio, interleaved) | `inl-vision` | 768-d dense, same space as the text tower | f32 or bf16 (bf16 on a GPU only); never f16 |
-| `google/embeddinggemma-2` (text, image and video, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML package (below); no audio tower |
+| `google/embeddinggemma-2` (text, image, video and audio, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML packages (below); audio from a package of its own (`--audio-package`) |
 | `perplexity-ai/pplx-embed-v2-late-0.6b` | `inl-late` | one 128-d vector per token | f32 by default; bf16 is faster but less exact |
 
 Every model is checked against its Hugging Face reference with golden tests
@@ -123,7 +123,7 @@ The ANE vectors are within cosine 0.9988 of the fp32 Sentence-Transformers
 reference (the fp32 PyTorch port of the same graph: 1.000000). Query latency is
 1.5x better than Metal, bulk throughput equal, memory 4x smaller.
 
-### Images and video on the Neural Engine
+### Images, video and audio on the Neural Engine
 
 `inl serve --multimodal --device ane` serves EmbeddingGemma 2 text, **images and
 video** from the same Core ML package: its vision functions turn an image into
@@ -132,9 +132,9 @@ packed text functions pool the sequence into the same 768-d vector the Metal
 engine returns. It is opt-in, like the text model. A video is its frames
 (1 per second, at most 32, 140 soft tokens each, as the reference samples them)
 through the same vision functions, so it costs no extra weights; it needs
-`ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`). The package has no audio
-tower: `--modalities` may name `text`, `image` and `video`, and a request with
-audio is refused with a message.
+`ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`). Audio runs from a package of
+its own (below); without one `--modalities` may name `text`, `image` and `video`,
+and a request with audio is refused with a message that says how to get one.
 
 The package ships three vision functions, for 70, 140 and 280 soft tokens per
 image (630, 1260 and 2520 patches); the default is 280, the reference budget
@@ -193,6 +193,35 @@ That is not a hang, so the first call of a function not yet loaded gets 15
 minutes more than the usual deadline; a call past its deadline cannot be
 cancelled and fails every later call of the process.
 
+#### Audio
+
+The audio tower is 305 M parameters, so it is a package of its own rather than a
+part of the text and image one: `scripts/ane/build_embeddinggemma2_audio.py` converts
+it from the checkpoint (about 2.5 minutes on an M4 Max; `scripts/ane/requirements.txt`
+plus `torch`, `coremltools`) into four fp16 functions for 5, 10, 20 and 30 s clips
+(125, 250, 500 and 750 soft tokens), sharing one copy of the weights (587 MB). Pass its
+directory as `--audio-package`; the first load hashes it, compiles it for this Mac and
+checks each function on first use against Hugging Face fp32 tokens (digest cosine at
+least 0.999, relative error at most 0.05; the build measured 0.99984 and 0.018 at worst).
+No audio package is published yet, so none is pinned: `KNOWN_AUDIO_PACKAGES` is empty
+until one is.
+
+The host decodes with `ffmpeg` (any container, 16 kHz mono, at most 30 s; a longer clip
+is cut, not split) and computes the log-mel frames with the code of the Metal engine;
+the function only runs the tower. Against the Hugging Face fp32 golden the reference
+clip scores 0.99985 and, with text around it, 0.99995; an mp3 of it agrees with the Metal
+engine on the same samples to 0.99999. The fp16 graph is less exact on tones than on
+broadband sound: against fp32 a 30 s clip of noise scores 0.99997 (0.99992 at worst over ten
+seeds), the reference clip looped 0.99996, a 440 Hz sine 0.99975 and a 200 to 4000 Hz chirp 0.99943, because the
+frames of a tone are alike and the mean pooling has no variety to average the rounding
+over. Warm, over `inl serve` with the text and audio towers, ffmpeg decode included:
+
+| | Neural Engine | Metal f32 |
+|---|---:|---:|
+| 3.3 s clip | 160 ms | 112 ms |
+| 30 s clip | 391 ms | 412 ms |
+| process footprint idle / after | 80 / 437 MB | 2.5 / 2.9 GB |
+
 ## The daemon
 
 ```sh
@@ -204,7 +233,8 @@ inl serve --sparse                # KURE-Sparse-nano, the sparse default (on the
 inl serve --multimodal            # EmbeddingGemma 2: text + image + video + audio
 inl serve --model perplexity-ai/pplx-embed-v2-late-0.6b   # late interaction: one vector per token
 inl serve --multimodal --modalities text,audio   # load only the towers listed
-inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video on the Neural Engine (no audio)
+inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video on the Neural Engine
+inl serve --multimodal --device ane --audio-package <dir>   # ... and audio, from a package built by scripts/ane/build_embeddinggemma2_audio.py
 inl serve --model <repo-or-dir> --device cuda --dtype bf16
 inl serve --model google/embeddinggemma-2 --device ane   # opt in: EmbeddingGemma 2 on the Apple Neural Engine
 

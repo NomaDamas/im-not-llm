@@ -32,6 +32,8 @@ pub struct EngineArgs {
     /// Multimodal towers to load (`text`, `image`, `video`, `audio`); `None`
     /// loads every tower the checkpoint has.
     pub modalities: Option<Vec<String>>,
+    /// The directory of a Neural Engine audio package (`--device ane` only).
+    pub audio_package: Option<String>,
 }
 
 impl EngineArgs {
@@ -124,6 +126,11 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     let model = args.model_or_default(kind);
     if effective_device(kind, args).as_deref() == Some(ANE_DEVICE) {
         return build_ane(kind, model, args);
+    }
+    if args.audio_package.is_some() {
+        return Err(InlError::Config(format!(
+            "an audio package runs on the Neural Engine: use --device {ANE_DEVICE} (the other devices serve audio from the checkpoint)"
+        )));
     }
     match kind {
         EngineKind::Dense => {
@@ -243,6 +250,7 @@ fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engin
                     .as_deref()
                     .map(inl_core::Modality::parse_list)
                     .transpose()?,
+                audio_package: args.audio_package.clone(),
                 ..inl_ane::AneMultimodalOptions::default()
             };
             return Ok(Engine::multimodal(Arc::new(
@@ -396,7 +404,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_neural_engine_refuses_the_audio_tower_it_does_not_have() {
+    fn the_neural_engine_refuses_audio_without_an_audio_package_and_says_how_to_get_one() {
         let error = build(
             EngineKind::Multimodal,
             &EngineArgs {
@@ -408,8 +416,44 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(error.contains("audio"), "{error}");
+        assert!(error.contains("audio package"), "{error}");
         assert!(error.contains("Neural Engine"), "{error}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_serves_audio_from_an_audio_package_directory() {
+        // Building reads nothing: the package is opened by the first request.
+        let engine = build(
+            EngineKind::Multimodal,
+            &EngineArgs {
+                device: Some("ane".into()),
+                audio_package: Some("/a/package/directory".into()),
+                modalities: Some(vec!["text".into(), "audio".into()]),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(engine.kind(), EngineKind::Multimodal);
+    }
+
+    #[test]
+    fn an_audio_package_is_for_the_neural_engine_only() {
+        for device in [None, Some("metal"), Some("cpu")] {
+            let error = build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: device.map(str::to_string),
+                    audio_package: Some("/a/package/directory".into()),
+                    ..EngineArgs::default()
+                },
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("audio package"), "{device:?}: {error}");
+            assert!(error.contains("--device ane"), "{device:?}: {error}");
+        }
     }
 
     fn device(

@@ -13,6 +13,8 @@
 //! (`package`) and the token table (`table`) are plain Rust; Core ML itself
 //! (`coreml`, [`AneEmbedder`], [`AneSparseEncoder`]) exists on macOS only.
 
+mod audio;
+mod audio_package;
 mod layout;
 mod package;
 mod table;
