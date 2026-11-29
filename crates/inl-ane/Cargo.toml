@@ -1,6 +1,6 @@
 [package]
 name = "inl-ane"
-description = "Dense and learned-sparse text embeddings and EmbeddingGemma 2 image embeddings on the Apple Neural Engine (Core ML): EmbeddingGemma 2, Qwen3-Embedding, KURE-Sparse-nano"
+description = "Dense and learned-sparse text embeddings and EmbeddingGemma 2 image, video and audio embeddings on the Apple Neural Engine (Core ML): EmbeddingGemma 2, Qwen3-Embedding, KURE-Sparse-nano"
 version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
