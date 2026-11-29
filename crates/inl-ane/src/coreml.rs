@@ -102,6 +102,8 @@ pub(crate) struct Function {
     model: Retained<MLModel>,
     provider: Retained<MLDictionaryFeatureProvider>,
     output: Retained<NSString>,
+    /// Expected output tensor shape: `[rows, width]` or `[1, rows, width]`.
+    output_shape: Vec<usize>,
     rows: usize,
     width: usize,
     names: Vec<String>,
@@ -120,10 +122,10 @@ impl Function {
                 return Err(InlError::Inference(format!("{what}: expected one output")));
             };
             let (rows, width) = match output.shape.as_slice() {
-                [rows, width] => (*rows, *width),
+                [rows, width] | [1, rows, width] => (*rows, *width),
                 other => {
                     return Err(InlError::Inference(format!(
-                        "{what}: output shape {other:?} is not [rows, width]"
+                        "{what}: output shape {other:?} is not [rows, width] or [1, rows, width]"
                     )))
                 }
             };
@@ -179,6 +181,7 @@ impl Function {
                 model,
                 provider,
                 output: NSString::from_str(&output.name),
+                output_shape: output.shape.clone(),
                 rows,
                 width,
                 names: spec.inputs.iter().map(|input| input.name.clone()).collect(),
@@ -200,6 +203,16 @@ impl Function {
     /// Run the function on the current inputs; `out` receives the output
     /// row-major as f32.
     pub(crate) fn predict(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        self.predict_with(out, |value| value)
+    }
+
+    /// Run the function on the current inputs; `out` receives the output
+    /// row-major as fp16 (exact when the Core ML output is already fp16).
+    pub(crate) fn predict_f16(&mut self, out: &mut Vec<f16>) -> Result<()> {
+        self.predict_with(out, f16::from_f32)
+    }
+
+    fn predict_with<T>(&mut self, out: &mut Vec<T>, convert: impl Fn(f32) -> T) -> Result<()> {
         autoreleasepool(|_| {
             // SAFETY: the provider's arrays point into live buffers.
             let result = unsafe {
@@ -210,18 +223,30 @@ impl Function {
             // SAFETY: reading a named feature of the prediction.
             let array = unsafe { result.featureValueForName(&self.output) }
                 .and_then(|value| unsafe { value.multiArrayValue() })
-                .ok_or_else(|| InlError::Inference("Core ML prediction has no embedding".into()))?;
+                .ok_or_else(|| {
+                    InlError::Inference(format!("Core ML prediction has no {}", self.output))
+                })?;
             // SAFETY: plain accessors.
             let (shape, strides, data_type) =
                 unsafe { (array.shape(), array.strides(), array.dataType()) };
             let shape: Vec<usize> = shape.iter().map(|n| n.as_isize() as usize).collect();
             let strides: Vec<usize> = strides.iter().map(|n| n.as_isize() as usize).collect();
-            if shape != [self.rows, self.width] {
+            if shape != self.output_shape {
                 return Err(InlError::Inference(format!(
-                    "Core ML output shape {shape:?}, expected [{}, {}]",
-                    self.rows, self.width
+                    "Core ML output shape {shape:?}, expected {:?}",
+                    self.output_shape
                 )));
             }
+            // For `[1, rows, width]` the leading batch index is always 0, so
+            // row/column strides are the trailing two entries.
+            let (row_stride, col_stride) = match strides.as_slice() {
+                [r, c] | [_, r, c] => (*r, *c),
+                other => {
+                    return Err(InlError::Inference(format!(
+                        "Core ML output strides {other:?} do not match shape {shape:?}"
+                    )))
+                }
+            };
             out.clear();
             out.reserve(self.rows * self.width);
             #[allow(deprecated)]
@@ -231,7 +256,7 @@ impl Function {
                 let base = array.dataPointer().as_ptr();
                 for row in 0..self.rows {
                     for column in 0..self.width {
-                        let at = row * strides[0] + column * strides[1];
+                        let at = row * row_stride + column * col_stride;
                         let value = if data_type == MLMultiArrayDataType::Float32 {
                             *base.cast::<f32>().add(at)
                         } else if data_type == MLMultiArrayDataType::Float16 {
@@ -241,7 +266,7 @@ impl Function {
                                 "Core ML output data type {data_type:?} is not float32/float16"
                             )));
                         };
-                        out.push(value);
+                        out.push(convert(value));
                     }
                 }
             }
