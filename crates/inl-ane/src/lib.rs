@@ -35,7 +35,7 @@ pub use embedder::{
 #[cfg(target_os = "macos")]
 pub use multimodal::{
     AneMultimodalEmbedder, AneMultimodalOptions, DEFAULT_MAX_SOFT_TOKENS,
-    DEFAULT_MULTIMODAL_MAX_LENGTH, SUPPORTED_SOFT_TOKENS,
+    DEFAULT_MAX_VIDEO_SOFT_TOKENS, DEFAULT_MULTIMODAL_MAX_LENGTH, SUPPORTED_SOFT_TOKENS,
 };
 
 /// The pinned package of `model` (a checkpoint id or its package repo).

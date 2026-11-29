@@ -115,7 +115,8 @@ struct ServeArgs {
     late: bool,
     /// With `--multimodal`: the towers to load, comma-separated from `text`,
     /// `image`, `video` and `audio` (default: every tower the checkpoint has;
-    /// on `--device ane` the package has `text` and `image`). A modality left
+    /// on `--device ane` the package has `text`, `image` and `video`, whose
+    /// frames go through the image tower). A modality left
     /// out is not loaded and is refused with 422.
     #[arg(long, value_delimiter = ',', requires = "multimodal")]
     modalities: Option<Vec<String>>,

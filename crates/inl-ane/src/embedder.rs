@@ -524,6 +524,12 @@ impl Loaded {
         }
     }
 
+    /// Whether text function `length` is already loaded (a first call also pays
+    /// for compiling it for the Neural Engine).
+    pub(crate) fn text_function_loaded(&self, length: usize) -> bool {
+        self.functions.lock().contains_key(&length)
+    }
+
     /// Load function `length` if no call has used it yet, then check it against
     /// the package's reference embeddings before it serves anything. A function
     /// that fails its check is not kept: the next call retries, and fails again.

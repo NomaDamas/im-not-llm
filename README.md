@@ -48,7 +48,7 @@ kernel compatibility patch described in `docs/DEVICES.md`.
 | `nlpai-lab/KURE-Sparse-nano` | `inl-sparse` | 36282-term sparse | f32 on every device (f16 changes which terms clear the threshold) |
 | `nlpai-lab/KURE-Sparse-nano` (`--device ane`, the default on Apple silicon) | `inl-ane` | 36282-term sparse | Apple Neural Engine, fp16 Core ML package (below) |
 | `google/embeddinggemma-2` (image, video, audio, interleaved) | `inl-vision` | 768-d dense, same space as the text tower | f32 or bf16 (bf16 on a GPU only); never f16 |
-| `google/embeddinggemma-2` (text and image, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML package (below); no video or audio tower |
+| `google/embeddinggemma-2` (text, image and video, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML package (below); no audio tower |
 | `perplexity-ai/pplx-embed-v2-late-0.6b` | `inl-late` | one 128-d vector per token | f32 by default; bf16 is faster but less exact |
 
 Every model is checked against its Hugging Face reference with golden tests
@@ -123,15 +123,18 @@ The ANE vectors are within cosine 0.9988 of the fp32 Sentence-Transformers
 reference (the fp32 PyTorch port of the same graph: 1.000000). Query latency is
 1.5x better than Metal, bulk throughput equal, memory 4x smaller.
 
-### Images on the Neural Engine
+### Images and video on the Neural Engine
 
-`inl serve --multimodal --device ane` serves EmbeddingGemma 2 text **and images**
-from the same Core ML package: its vision functions turn an image into soft
-tokens, the host puts them where the `<|image|>` placeholders are, and the
+`inl serve --multimodal --device ane` serves EmbeddingGemma 2 text, **images and
+video** from the same Core ML package: its vision functions turn an image into
+soft tokens, the host puts them where the `<|image|>` placeholders are, and the
 packed text functions pool the sequence into the same 768-d vector the Metal
-engine returns. It is opt-in, like the text model, and has no video or audio
-tower: `--modalities` may name `text` and `image` only, and a request with
-video or audio is refused with a message.
+engine returns. It is opt-in, like the text model. A video is its frames
+(1 per second, at most 32, 140 soft tokens each, as the reference samples them)
+through the same vision functions, so it costs no extra weights; it needs
+`ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`). The package has no audio
+tower: `--modalities` may name `text`, `image` and `video`, and a request with
+audio is refused with a message.
 
 The package ships three vision functions, for 70, 140 and 280 soft tokens per
 image (630, 1260 and 2520 patches); the default is 280, the reference budget
@@ -167,9 +170,28 @@ functions is, by the package authors' measurements, wired only while they run
 (and about 60 s after) and purgeable under memory pressure (not measured here),
 where Metal keeps its 3 GB of weights resident. With
 `--modalities text` the footprint is 76 / 166 MB (265 MB of working memory)
-against 1.7 / 1.4 GB on Metal. One machine, one OS build: the Neural Engine
+against 1.7 / 1.4 GB on Metal. A 3-frame video (3 x 140 soft tokens, ffmpeg
+decode included) takes 559 ms warm on the Neural Engine against 335 ms on
+Metal. One machine, one OS build: the Neural Engine
 varies by chip, and the package's own self-test is the guard that a different
 macOS build has not miscompiled a function.
+
+Video vectors agree with the Metal engine on the same decoded frames to 0.99997
+or better for every case of the checked-in video golden (default settings, 2 fps
+with 70 tokens per frame, text around the video, and a 32-frame clip), and with
+a Hugging Face fp32 run on the same frames to 0.99998. The checked-in video
+golden itself is not reproducible on every machine: on one with ffmpeg 9.1 the
+Metal engine and Hugging Face fp32 both score 0.9958 against it, because the
+frames decode to different pixels, and `inl-vision`'s own video test fails there
+for the same reason. The Neural Engine tests therefore hold it to the Metal
+engine on identical frames always, and to the golden only where Metal itself
+reproduces it.
+
+The first call of each function compiles it for the Neural Engine, which takes
+minutes for the long text functions a clip of more than about 20 frames needs.
+That is not a hang, so the first call of a function not yet loaded gets 15
+minutes more than the usual deadline; a call past its deadline cannot be
+cancelled and fails every later call of the process.
 
 ## The daemon
 
@@ -182,7 +204,7 @@ inl serve --sparse                # KURE-Sparse-nano, the sparse default (on the
 inl serve --multimodal            # EmbeddingGemma 2: text + image + video + audio
 inl serve --model perplexity-ai/pplx-embed-v2-late-0.6b   # late interaction: one vector per token
 inl serve --multimodal --modalities text,audio   # load only the towers listed
-inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images on the Neural Engine (no video or audio)
+inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video on the Neural Engine (no audio)
 inl serve --model <repo-or-dir> --device cuda --dtype bf16
 inl serve --model google/embeddinggemma-2 --device ane   # opt in: EmbeddingGemma 2 on the Apple Neural Engine
 

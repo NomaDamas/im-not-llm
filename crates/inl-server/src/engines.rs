@@ -389,27 +389,27 @@ mod tests {
             )
         };
         assert!(towers(&["text", "image"]).is_ok());
+        assert!(towers(&["text", "image", "video"]).is_ok());
+        assert!(towers(&["text", "video"]).is_ok());
         assert!(towers(&["text"]).is_ok());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn the_neural_engine_refuses_the_video_and_audio_towers_it_does_not_have() {
-        for tower in ["video", "audio"] {
-            let error = build(
-                EngineKind::Multimodal,
-                &EngineArgs {
-                    device: Some("ane".into()),
-                    modalities: Some(vec!["text".into(), tower.into()]),
-                    ..EngineArgs::default()
-                },
-            )
-            .err()
-            .unwrap()
-            .to_string();
-            assert!(error.contains(tower), "{error}");
-            assert!(error.contains("Neural Engine"), "{error}");
-        }
+    fn the_neural_engine_refuses_the_audio_tower_it_does_not_have() {
+        let error = build(
+            EngineKind::Multimodal,
+            &EngineArgs {
+                device: Some("ane".into()),
+                modalities: Some(vec!["text".into(), "audio".into()]),
+                ..EngineArgs::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("audio"), "{error}");
+        assert!(error.contains("Neural Engine"), "{error}");
     }
 
     fn device(
