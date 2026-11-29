@@ -15,7 +15,7 @@
 
 use crate::coreml::{self, Function};
 use crate::layout::{self, Call, Family, Segment, SPLADE_BLOCK};
-use crate::multimodal::VisionRuntime;
+use crate::multimodal::{AudioRuntime, VisionRuntime};
 use crate::package::{self, FunctionSpec, Package, Part};
 use crate::table::TokenTable;
 use async_trait::async_trait;
@@ -75,7 +75,7 @@ pub struct AneEmbedder {
 impl AneEmbedder {
     pub fn new(options: AneOptions) -> Result<Self> {
         Ok(Self {
-            ane: Ane::new(options, false, false)?,
+            ane: Ane::new(options, false, false, None)?,
         })
     }
 }
@@ -89,7 +89,7 @@ pub struct AneSparseEncoder {
 impl AneSparseEncoder {
     pub fn new(options: AneOptions) -> Result<Self> {
         Ok(Self {
-            ane: Ane::new(options, true, false)?,
+            ane: Ane::new(options, true, false, None)?,
         })
     }
 }
@@ -101,6 +101,8 @@ pub(crate) struct Ane {
     sparse: bool,
     /// The engine serves images: the package's vision half is loaded too.
     with_vision: bool,
+    /// The directory of the audio package, when the engine serves audio.
+    audio_package: Option<String>,
     pub(crate) slot: LoadSlot<Arc<Loaded>>,
     /// Serializes requests ahead of the per-call deadline.
     pub(crate) gate: tokio::sync::Mutex<()>,
@@ -120,6 +122,8 @@ pub(crate) struct Loaded {
     head: Head,
     /// The image half, when the engine serves images.
     pub(crate) vision: Option<VisionRuntime>,
+    /// The audio half, when the engine serves audio.
+    pub(crate) audio: Option<AudioRuntime>,
     /// Functions loaded so far, by length. A function is created on the first
     /// call that needs it: loading all of them (eight for SPLADE) costs about
     /// 2 s of a cold start, and a query only ever touches the smallest.
@@ -219,7 +223,12 @@ impl Splade {
 }
 
 impl Ane {
-    pub(crate) fn new(options: AneOptions, sparse: bool, with_vision: bool) -> Result<Self> {
+    pub(crate) fn new(
+        options: AneOptions,
+        sparse: bool,
+        with_vision: bool,
+        audio_package: Option<String>,
+    ) -> Result<Self> {
         if options.id.is_empty() {
             return Err(InlError::Config(
                 "ANE engine id is missing a model name".into(),
@@ -232,6 +241,7 @@ impl Ane {
             options,
             sparse,
             with_vision,
+            audio_package,
             slot: LoadSlot::new(),
             gate: tokio::sync::Mutex::new(()),
         })
@@ -242,8 +252,10 @@ impl Ane {
             .get_or_load(|| async {
                 let options = self.options.clone();
                 let (sparse, with_vision) = (self.sparse, self.with_vision);
+                let audio_package = self.audio_package.clone();
                 tokio::task::spawn_blocking(move || {
-                    Loaded::load(&options, sparse, with_vision).map(Arc::new)
+                    Loaded::load(&options, sparse, with_vision, audio_package.as_deref())
+                        .map(Arc::new)
                 })
                 .await
                 .map_err(|error| InlError::Inference(format!("ANE load join failed: {error}")))?
@@ -321,7 +333,12 @@ impl Ane {
 }
 
 impl Loaded {
-    fn load(options: &AneOptions, sparse: bool, with_vision: bool) -> Result<Self> {
+    fn load(
+        options: &AneOptions,
+        sparse: bool,
+        with_vision: bool,
+        audio_package: Option<&str>,
+    ) -> Result<Self> {
         if !cfg!(target_arch = "aarch64") {
             return Err(InlError::Config(
                 "the Apple Neural Engine needs an Apple silicon Mac".into(),
@@ -397,6 +414,10 @@ impl Loaded {
         } else {
             None
         };
+        let audio = match audio_package {
+            Some(path) => Some(AudioRuntime::load(path, &cache, &tokenizer)?),
+            None => None,
+        };
         let loaded = Self {
             family,
             tokenizer,
@@ -407,6 +428,7 @@ impl Loaded {
             table,
             head,
             vision,
+            audio,
             functions: Mutex::new(BTreeMap::new()),
             source: FunctionSource {
                 mlmodelc,

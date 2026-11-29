@@ -356,7 +356,7 @@ pub(crate) fn resolve(id: &str, cache_dir: PathBuf, with_vision: bool) -> Result
     Ok(package)
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];

@@ -11,9 +11,12 @@
 //! serves anything. A caller that serves text only never fetches, hashes or
 //! compiles the vision half.
 
-use crate::coreml::Function;
+use crate::audio::{self as audio_host, AudioFeed, AudioFunction, AudioInput, AudioManifest};
+use crate::audio_package::{self, AudioPackage, SELFTEST_BLOB, SELFTEST_FILE};
+use crate::coreml::{self, Function};
 use crate::embedder::{
-    compiled_part, Ane, AneOptions, Loaded, ANE_DEADLINE, DEFAULT_TIMEOUT_SECONDS,
+    compiled_part, Ane, AneOptions, BlobRef, Loaded, Tolerance, ANE_DEADLINE,
+    DEFAULT_TIMEOUT_SECONDS,
 };
 use crate::layout;
 use crate::package::{FunctionSpec, Package, Part};
@@ -26,6 +29,7 @@ use half::f16;
 use inl_core::{EngineInfo, InlError, Modality, MultimodalEngine, MultimodalInput, Result};
 use inl_vision::PreprocessedImage;
 use parking_lot::Mutex;
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,10 +68,14 @@ pub struct AneMultimodalOptions {
     pub max_video_soft_tokens: usize,
     /// Frames sampled per second of video (the reference uses 1).
     pub video_fps: f64,
-    /// The towers to serve: `text`, `image` and `video` (the default is all
-    /// three; a video is its frames through the image tower, so it costs no
-    /// extra weights). The package has no audio tower, so that is refused.
+    /// The towers to serve: `text`, `image` and `video` (a video is its frames
+    /// through the image tower, so it costs no extra weights), and `audio` when
+    /// `audio_package` names one. The default is every tower there is.
     pub modalities: Option<Vec<Modality>>,
+    /// The directory of an audio package (`scripts/ane/build_embeddinggemma2_audio.py`):
+    /// the audio tower is a package of its own, not part of the text and image one.
+    /// `None` serves no audio.
+    pub audio_package: Option<String>,
     /// Output width: 768, or a Matryoshka prefix of 512, 256 or 128 that is
     /// re-normalized.
     pub output_dim: usize,
@@ -85,6 +93,7 @@ impl Default for AneMultimodalOptions {
             max_video_soft_tokens: DEFAULT_MAX_VIDEO_SOFT_TOKENS,
             video_fps: inl_vision::video::DEFAULT_FPS,
             modalities: None,
+            audio_package: None,
             output_dim: FULL_DIM,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
         }
@@ -118,25 +127,25 @@ impl AneMultimodalOptions {
                 self.output_dim
             )));
         }
-        let wanted = self
-            .modalities
-            .clone()
-            .unwrap_or_else(|| vec![Modality::Text, Modality::Image, Modality::Video]);
+        let wanted = self.modalities.clone().unwrap_or_else(|| {
+            let mut all = vec![Modality::Text, Modality::Image, Modality::Video];
+            if self.audio_package.is_some() {
+                all.push(Modality::Audio);
+            }
+            all
+        });
         let mut modalities = Vec::new();
         for modality in wanted {
-            match modality {
-                Modality::Text | Modality::Image | Modality::Video => {
-                    if !modalities.contains(&modality) {
-                        modalities.push(modality);
-                    }
-                }
-                other => {
-                    return Err(InlError::Config(format!(
-                        "the Neural Engine package has no {} tower: it serves text, image and video (use --device metal for {})",
-                        other.as_str(),
-                        other.as_str()
-                    )))
-                }
+            if modality == Modality::Audio && self.audio_package.is_none() {
+                return Err(InlError::Config(
+                    "the Neural Engine has no audio tower without an audio package: build one with \
+                     scripts/ane/build_embeddinggemma2_audio.py and pass its directory (audio_package, \
+                     --audio-package), or use --device metal for audio"
+                        .into(),
+                ));
+            }
+            if !modalities.contains(&modality) {
+                modalities.push(modality);
             }
         }
         if !modalities.contains(&Modality::Text) {
@@ -154,8 +163,13 @@ fn needs_vision(modalities: &[Modality]) -> bool {
     modalities.contains(&Modality::Image) || modalities.contains(&Modality::Video)
 }
 
-/// An EmbeddingGemma 2 embedder over text, images and video on the Neural
-/// Engine (a [`MultimodalEngine`]).
+/// Audio runs from a package of its own, and only when it is served.
+fn needs_audio(modalities: &[Modality]) -> bool {
+    modalities.contains(&Modality::Audio)
+}
+
+/// An EmbeddingGemma 2 embedder over text, images, video and audio on the
+/// Neural Engine (a [`MultimodalEngine`]).
 pub struct AneMultimodalEmbedder {
     ane: Ane,
     modalities: Vec<Modality>,
@@ -170,6 +184,11 @@ impl AneMultimodalEmbedder {
     pub fn new(options: AneMultimodalOptions) -> Result<Self> {
         let modalities = options.validate()?;
         let with_vision = needs_vision(&modalities);
+        let audio_package = if needs_audio(&modalities) {
+            options.audio_package.clone()
+        } else {
+            None
+        };
         let ane = Ane::new(
             AneOptions {
                 id: options.id,
@@ -179,6 +198,7 @@ impl AneMultimodalEmbedder {
             },
             false,
             with_vision,
+            audio_package,
         )?;
         Ok(Self {
             ane,
@@ -211,9 +231,9 @@ impl AneMultimodalEmbedder {
                 "video input is not enabled: serve with the video modality".into(),
             ));
         }
-        if !input.audios.is_empty() {
+        if !input.audios.is_empty() && !self.modalities.contains(&Modality::Audio) {
             return Err(InlError::InvalidInput(
-                "audio is not supported on the Neural Engine: the package has no audio tower (use --device metal)"
+                "audio input is not enabled: the Neural Engine serves audio from an audio package (audio_package, --audio-package)"
                     .into(),
             ));
         }
@@ -222,7 +242,11 @@ impl AneMultimodalEmbedder {
                 "image input is not enabled: serve with the image modality".into(),
             ));
         }
-        if input.text.is_none() && input.images.is_empty() && input.videos.is_empty() {
+        if input.text.is_none()
+            && input.images.is_empty()
+            && input.videos.is_empty()
+            && input.audios.is_empty()
+        {
             return Err(InlError::InvalidInput(
                 "an input has neither text nor media".into(),
             ));
@@ -254,14 +278,18 @@ impl AneMultimodalEmbedder {
             .iter()
             .flat_map(|input| input.videos.iter().map(|video| video.bytes.clone()))
             .collect();
-        let media = if images.is_empty() && videos.is_empty() {
+        let audios: Vec<Vec<u8>> = inputs
+            .iter()
+            .flat_map(|input| input.audios.iter().map(|audio| audio.bytes.clone()))
+            .collect();
+        let media = if images.is_empty() && videos.is_empty() && audios.is_empty() {
             PreparedMedia::default()
         } else {
             let preparing = Arc::clone(&loaded);
             let fps = self.video_fps;
             ANE_DEADLINE
                 .run("ANE media preprocessing", self.ane.budget(), move || {
-                    preparing.prepare_media(&images, budget, &videos, video_budget, fps)
+                    preparing.prepare_media(&images, budget, &videos, video_budget, fps, &audios)
                 })
                 .await?
         };
@@ -277,32 +305,48 @@ impl AneMultimodalEmbedder {
             }
             soft_videos.push(encoded);
         }
+        let mut soft_audios: Vec<(Vec<f16>, usize)> = Vec::with_capacity(media.audios.len());
+        for (feed, bucket) in media.audios {
+            soft_audios.push(self.encode_audio(&loaded, bucket, feed).await?);
+        }
 
         // Text: expand each input's placeholders, tokenize, and lay the token
         // and soft-token rows out as the text function's `inputs_embeds`.
-        let (mut next_image, mut next_video) = (0, 0);
+        let (mut next_image, mut next_video, mut next_audio) = (0, 0, 0);
         let mut prepared = Vec::with_capacity(inputs.len());
         for input in &inputs {
             let own_images = &soft_images[next_image..next_image + input.images.len()];
             next_image += input.images.len();
             let own_videos = &soft_videos[next_video..next_video + input.videos.len()];
             next_video += input.videos.len();
+            let own_audios = &soft_audios[next_audio..next_audio + input.audios.len()];
+            next_audio += input.audios.len();
             let text = input.text.clone().unwrap_or_else(|| {
-                vision::placeholders_only(input.images.len(), input.videos.len())
+                vision::placeholders_only(
+                    input.images.len(),
+                    input.videos.len(),
+                    input.audios.len(),
+                )
             });
-            let image_counts: Vec<usize> = own_images.iter().map(|(_, tokens)| *tokens).collect();
-            let video_counts: Vec<Vec<usize>> = own_videos
-                .iter()
-                .map(|frames| frames.iter().map(|(_, tokens)| *tokens).collect())
-                .collect();
+            let counts = vision::Counts {
+                images: own_images.iter().map(|(_, tokens)| *tokens).collect(),
+                videos: own_videos
+                    .iter()
+                    .map(|frames| frames.iter().map(|(_, tokens)| *tokens).collect())
+                    .collect(),
+                audios: own_audios.iter().map(|(_, tokens)| *tokens).collect(),
+            };
             let rows_of =
                 |soft: &(Vec<f16>, usize)| -> Vec<f16> { soft.0[..soft.1 * POSITION_ROW].to_vec() };
-            let image_rows: Vec<f16> = own_images.iter().flat_map(rows_of).collect();
-            let video_rows: Vec<f16> = own_videos
-                .iter()
-                .flat_map(|frames| frames.iter().flat_map(rows_of))
-                .collect();
-            prepared.push((text, image_counts, video_counts, image_rows, video_rows));
+            let rows = vision::Rows {
+                images: own_images.iter().flat_map(rows_of).collect(),
+                videos: own_videos
+                    .iter()
+                    .flat_map(|frames| frames.iter().flat_map(rows_of))
+                    .collect(),
+                audios: own_audios.iter().flat_map(rows_of).collect(),
+            };
+            prepared.push((text, counts, rows));
         }
         let building = Arc::clone(&loaded);
         let rows = Arc::new(
@@ -310,9 +354,7 @@ impl AneMultimodalEmbedder {
                 .run("ANE tokenization", self.ane.budget(), move || {
                     prepared
                         .iter()
-                        .map(|(text, images, videos, image_rows, video_rows)| {
-                            building.input_rows(text, images, videos, image_rows, video_rows)
-                        })
+                        .map(|(text, counts, rows)| building.input_rows(text, counts, rows))
                         .collect::<Result<Vec<Vec<f16>>>>()
                 })
                 .await?,
@@ -364,6 +406,28 @@ impl AneMultimodalEmbedder {
         let rows = ANE_DEADLINE
             .run("ANE image embedding", budget_of_call, move || {
                 running.run_image(budget, &feed)
+            })
+            .await?;
+        Ok((rows, tokens))
+    }
+}
+
+impl AneMultimodalEmbedder {
+    /// One audio call under the gate: the soft tokens of `feed` from function
+    /// `bucket` and how many rows of the result are real.
+    async fn encode_audio(
+        &self,
+        loaded: &Arc<Loaded>,
+        bucket: usize,
+        feed: AudioFeed,
+    ) -> Result<(Vec<f16>, usize)> {
+        let _gate = self.ane.gate.lock().await;
+        let running = Arc::clone(loaded);
+        let tokens = feed.tokens;
+        let budget_of_call = call_budget(self.ane.budget(), !loaded.audio_function_loaded(bucket));
+        let rows = ANE_DEADLINE
+            .run("ANE audio embedding", budget_of_call, move || {
+                running.run_audio(bucket, &feed)
             })
             .await?;
         Ok((rows, tokens))
@@ -434,12 +498,143 @@ pub(crate) struct VisionRuntime {
     functions: Mutex<BTreeMap<usize, Function>>,
 }
 
+/// The audio half of a loaded engine: the compiled audio package and the audio
+/// functions loaded so far.
+pub(crate) struct AudioRuntime {
+    mlmodelc: PathBuf,
+    package: AudioPackage,
+    selftest: AudioSelfTest,
+    /// Audio functions loaded so far, by soft-token count; each is created by
+    /// the first clip that needs it and kept only once its self-test passed.
+    functions: Mutex<BTreeMap<usize, Function>>,
+}
+
+/// `selftest.json` of an audio package and the blob it points into.
+struct AudioSelfTest {
+    spec: AudioSelfTestSpec,
+    blob: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct AudioSelfTestSpec {
+    digest: BlobRef,
+    tolerance: BTreeMap<String, Tolerance>,
+    tests: Vec<AudioSelfTestCase>,
+}
+
+#[derive(Deserialize)]
+struct AudioSelfTestCase {
+    function: String,
+    kind: String,
+    frames: usize,
+    valid_tokens: usize,
+    features: BlobRef,
+    expected: BlobRef,
+}
+
+/// The inputs an audio function takes, by name.
+const AUDIO_INPUTS: [&str; 4] = ["features", "keep1", "band", "bias"];
+
+impl AudioRuntime {
+    /// Resolve and compile the audio package at `path`, check the tokenizer knows
+    /// its placeholders, and read its self-test. Loads no function.
+    pub(crate) fn load(path: &str, cache: &Path, tokenizer: &Tokenizer) -> Result<Self> {
+        for (token, id) in [
+            (vision::AUDIO_PLACEHOLDER, vision::AUDIO_PLACEHOLDER_ID),
+            (vision::AUDIO_OPEN, vision::AUDIO_OPEN_ID),
+            (vision::AUDIO_CLOSE, vision::AUDIO_CLOSE_ID),
+        ] {
+            match tokenizer.token_to_id(token) {
+                Some(found) if found == id => {}
+                other => {
+                    return Err(InlError::Inference(format!(
+                        "the package tokenizer maps {token} to {other:?}, expected id {id}"
+                    )))
+                }
+            }
+        }
+        let package = audio_package::resolve(path)?;
+        let spec = package.mlpackage()?;
+        for (name, function) in &package.manifest.audio.functions {
+            let declared = spec.functions.get(name).ok_or_else(|| {
+                InlError::Inference(format!("audio package has no function {name}"))
+            })?;
+            let mut names: Vec<&str> = declared.inputs.iter().map(|i| i.name.as_str()).collect();
+            names.sort_unstable();
+            let mut expected = AUDIO_INPUTS.to_vec();
+            expected.sort_unstable();
+            if names != expected || function.frames != 4 * function.tokens {
+                return Err(InlError::Inference(format!(
+                    "audio function {name} takes {names:?} over {} frames, expected {expected:?} over {}",
+                    function.frames,
+                    4 * function.tokens
+                )));
+            }
+        }
+        let mlmodelc = compiled_audio(&package, cache)?;
+        let raw = std::fs::read(package.path(SELFTEST_FILE))?;
+        let spec: AudioSelfTestSpec = serde_json::from_slice(&raw).map_err(|error| {
+            InlError::Inference(format!("{SELFTEST_FILE} of the audio package: {error}"))
+        })?;
+        let blob = std::fs::read(package.path(SELFTEST_BLOB))?;
+        Ok(Self {
+            mlmodelc,
+            package,
+            selftest: AudioSelfTest { spec, blob },
+            functions: Mutex::new(BTreeMap::new()),
+        })
+    }
+}
+
+/// The compiled model of an audio package, compiling it on first use: one
+/// directory per manifest, hashed once (a stamp says so) and compiled once.
+fn compiled_audio(package: &AudioPackage, cache: &Path) -> Result<PathBuf> {
+    let dir = cache.join("ane").join(format!(
+        "{}-{}",
+        package.manifest.name,
+        &package.manifest_sha256[..16]
+    ));
+    let spec = package.mlpackage()?;
+    let name = &package.manifest.audio.package;
+    let mlmodelc = dir.join(format!("{name}.mlmodelc"));
+    let stamp = dir.join("verified");
+    let fresh = mlmodelc.is_dir()
+        && std::fs::read_to_string(&stamp).is_ok_and(|sha| sha == package.manifest_sha256);
+    package.verify(fresh)?;
+    if fresh {
+        return Ok(mlmodelc);
+    }
+    tracing::info!(
+        package = %package.manifest.name,
+        into = %dir.display(),
+        "compiling the audio Core ML package for this Mac (first use; the Neural Engine compile of each function follows)"
+    );
+    std::fs::create_dir_all(&dir)?;
+    let mlpackage = dir.join(format!("{name}.mlpackage"));
+    let partial = dir.join(format!("{name}.mlmodelc.partial"));
+    for stale in [&mlpackage, &partial, &mlmodelc] {
+        if stale.exists() {
+            std::fs::remove_dir_all(stale)?;
+        }
+    }
+    crate::package::materialize(&package.path(&spec.mlpackage), &mlpackage)?;
+    let compiled = coreml::compile(&mlpackage)?;
+    crate::package::copy_dir(&compiled, &partial)?;
+    std::fs::rename(&partial, &mlmodelc)?;
+    let _ = std::fs::remove_dir_all(&compiled);
+    std::fs::remove_dir_all(&mlpackage)?;
+    std::fs::write(&stamp, &package.manifest_sha256)?;
+    Ok(mlmodelc)
+}
+
 /// The vision inputs of a request's media: one per image, and per video one per
 /// sampled frame.
 #[derive(Default)]
 pub(crate) struct PreparedMedia {
     images: Vec<VisionFeed>,
     videos: Vec<Vec<VisionFeed>>,
+    /// Each clip's inputs and the soft-token count of the audio function it runs in.
+    audios: Vec<(AudioFeed, usize)>,
 }
 
 /// The inputs a vision function takes, by name.
@@ -531,10 +726,33 @@ impl Loaded {
         videos: &[Vec<u8>],
         video_budget: usize,
         fps: f64,
+        audios: &[Vec<u8>],
     ) -> Result<PreparedMedia> {
+        let mut prepared = PreparedMedia::default();
+        for bytes in audios {
+            let audio = self.audio()?;
+            let samples = inl_vision::audio::decode(bytes)?;
+            let features = inl_vision::audio::log_mel(&samples)?;
+            let (_, function) = audio
+                .package
+                .manifest
+                .audio
+                .function_for(features.tokens())?;
+            let feed = audio_host::feed(
+                &AudioInput {
+                    data: &features.data,
+                    frames: features.frames,
+                    valid: features.valid,
+                },
+                &function,
+            )?;
+            prepared.audios.push((feed, function.tokens));
+        }
+        if images.is_empty() && videos.is_empty() {
+            return Ok(prepared);
+        }
         let vision = self.vision()?;
         let max_frames = vision::video_frame_limit(self.max_length, video_budget);
-        let mut prepared = PreparedMedia::default();
         if !images.is_empty() {
             vision.manifest.function(budget)?;
             for bytes in images {
@@ -572,12 +790,10 @@ impl Loaded {
     pub(crate) fn input_rows(
         &self,
         text: &str,
-        images: &[usize],
-        videos: &[Vec<usize>],
-        image_rows: &[f16],
-        video_rows: &[f16],
+        counts: &vision::Counts,
+        rows: &vision::Rows,
     ) -> Result<Vec<f16>> {
-        let expanded = vision::expand_placeholders(text, images, videos)?;
+        let expanded = vision::expand_placeholders(text, counts)?;
         let encoding = self
             .tokenizer
             .encode(expanded.as_str(), true)
@@ -595,7 +811,7 @@ impl Loaded {
                 self.max_length
             )));
         }
-        vision::assemble_rows(&self.table, ids, image_rows, video_rows)
+        vision::assemble_rows(&self.table, ids, rows)
     }
 
     /// The soft tokens of one image: its first `feed.tokens` rows of the
@@ -754,6 +970,157 @@ impl Loaded {
     }
 }
 
+impl Loaded {
+    fn audio(&self) -> Result<&AudioRuntime> {
+        self.audio.as_ref().ok_or_else(|| {
+            InlError::InvalidInput(
+                "audio input is not enabled: the Neural Engine serves audio from an audio package (audio_package, --audio-package)"
+                    .into(),
+            )
+        })
+    }
+
+    /// Whether audio function `bucket` is already loaded.
+    pub(crate) fn audio_function_loaded(&self, bucket: usize) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|audio| audio.functions.lock().contains_key(&bucket))
+    }
+
+    /// The soft tokens of one clip: its first `feed.tokens` rows of audio function
+    /// `bucket`'s output, `[tokens, 512]`.
+    pub(crate) fn run_audio(&self, bucket: usize, feed: &AudioFeed) -> Result<Vec<f16>> {
+        self.ensure_audio_function(bucket)?;
+        let mut rows = self.run_audio_loaded(bucket, feed)?;
+        rows.truncate(feed.tokens * POSITION_ROW);
+        Ok(rows)
+    }
+
+    /// Run audio function `bucket`, which is already in the map: the whole
+    /// `[S, 512]` output.
+    fn run_audio_loaded(&self, bucket: usize, feed: &AudioFeed) -> Result<Vec<f16>> {
+        let audio = self.audio()?;
+        let mut functions = audio.functions.lock();
+        let function = functions
+            .get_mut(&bucket)
+            .expect("the audio function is loaded");
+        for (name, values) in [
+            ("features", &feed.features),
+            ("keep1", &feed.keep1),
+            ("bias", &feed.bias),
+        ] {
+            let input = function.input(name);
+            if input.len() != values.len() {
+                return Err(InlError::Inference(format!(
+                    "audio input {name} has {} values, the function takes {}",
+                    values.len(),
+                    input.len()
+                )));
+            }
+            input.copy_from_slice(values);
+        }
+        let mut out = Vec::new();
+        function.predict_f16(&mut out)?;
+        Ok(out)
+    }
+
+    /// Load audio function `bucket` if no clip has used it yet, then check it against
+    /// the package's reference tokens before it serves anything. A function that
+    /// fails its check is not kept.
+    fn ensure_audio_function(&self, bucket: usize) -> Result<()> {
+        let audio = self.audio()?;
+        if audio.functions.lock().contains_key(&bucket) {
+            return Ok(());
+        }
+        let name = AudioManifest::function_name(bucket);
+        let spec = audio
+            .package
+            .mlpackage()?
+            .functions
+            .get(&name)
+            .ok_or_else(|| {
+                InlError::Inference(format!("audio function {name} is not part of this package"))
+            })?;
+        let started = std::time::Instant::now();
+        let mut function = Function::load(&audio.mlmodelc, &name, spec)?;
+        // The band is a constant of the function: write it once, not per clip.
+        function
+            .input("band")
+            .copy_from_slice(&audio_host::band(bucket));
+        tracing::debug!(function = %name, seconds = started.elapsed().as_secs_f32(), "ANE function loaded");
+        audio.functions.lock().insert(bucket, function);
+        if let Err(error) = self.self_test_audio(bucket) {
+            audio.functions.lock().remove(&bucket);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The package's reference clips through function `bucket`: the first `valid_tokens`
+    /// rows, projected through the package's `[512, 8]` digest, must match the Hugging
+    /// Face fp32 reference.
+    fn self_test_audio(&self, bucket: usize) -> Result<()> {
+        let audio = self.audio()?;
+        let data = &audio.selftest;
+        let name = AudioManifest::function_name(bucket);
+        let digest = data.spec.digest.read(&data.blob)?;
+        let tolerance = data
+            .spec
+            .tolerance
+            .get("audio")
+            .ok_or_else(|| InlError::Inference("audio self-test has no tolerance".into()))?;
+        let function = AudioFunction {
+            tokens: bucket,
+            frames: 4 * bucket,
+        };
+        let mut tested = 0;
+        let mut worst = f64::INFINITY;
+        for test in data
+            .spec
+            .tests
+            .iter()
+            .filter(|t| t.function == name && t.kind == "audio")
+        {
+            let features = test.features.read(&data.blob)?;
+            let feed = audio_host::feed(
+                &AudioInput {
+                    data: &features,
+                    frames: test.frames,
+                    valid: test.frames,
+                },
+                &function,
+            )?;
+            if feed.tokens != test.valid_tokens {
+                return Err(InlError::Inference(format!(
+                    "audio self-test {name}: the clip has {} tokens, the test expects {}",
+                    feed.tokens, test.valid_tokens
+                )));
+            }
+            let rows = self.run_audio_loaded(bucket, &feed)?;
+            let projected = audio_host::project(&rows[..test.valid_tokens * POSITION_ROW], &digest);
+            let expected = test.expected.read(&data.blob)?;
+            let (cosine, relative) = vision::digest_metrics(&projected, &expected);
+            worst = worst.min(cosine);
+            if cosine < tolerance.min_cos
+                || tolerance.max_rel_err.is_some_and(|limit| relative > limit)
+            {
+                return Err(InlError::Inference(format!(
+                    "ANE self-test failed: {name} has cosine {cosine:.6} and relative error {relative:.4} to the reference (minimum {}, maximum {:?})",
+                    tolerance.min_cos, tolerance.max_rel_err
+                )));
+            }
+            tested += 1;
+        }
+        if tested == 0 {
+            return Err(InlError::Inference(format!(
+                "ANE self-test has no case for {name}"
+            )));
+        }
+        tracing::info!(function = %name, worst_cosine = worst, "ANE self-test passed");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn the_audio_tower_is_refused_because_the_package_has_none() {
+    fn audio_without_an_audio_package_is_refused_with_how_to_get_one() {
         let error = AneMultimodalOptions {
             modalities: Some(vec![Modality::Text, Modality::Audio]),
             ..options()
@@ -830,6 +1197,44 @@ mod tests {
         .to_string();
         assert!(error.contains("audio"), "{error}");
         assert!(error.contains("Neural Engine"), "{error}");
+        assert!(error.contains("audio package"), "{error}");
+    }
+
+    #[test]
+    fn an_audio_package_adds_the_audio_tower_to_the_defaults() {
+        let with_package = AneMultimodalOptions {
+            audio_package: Some("/some/package".into()),
+            ..options()
+        };
+        assert_eq!(
+            with_package.validate().unwrap(),
+            [
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio
+            ]
+        );
+        // Naming the towers still works, audio alone beside text included.
+        let text_and_audio = AneMultimodalOptions {
+            modalities: Some(vec![Modality::Text, Modality::Audio]),
+            ..with_package
+        };
+        assert_eq!(
+            text_and_audio.validate().unwrap(),
+            [Modality::Text, Modality::Audio]
+        );
+    }
+
+    #[test]
+    fn audio_alone_needs_no_vision_half_and_vision_needs_no_audio_package() {
+        assert!(!needs_vision(&[Modality::Text, Modality::Audio]));
+        assert!(needs_audio(&[Modality::Text, Modality::Audio]));
+        assert!(!needs_audio(&[
+            Modality::Text,
+            Modality::Image,
+            Modality::Video
+        ]));
     }
 
     #[test]
@@ -954,6 +1359,13 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("audio"));
+        // With an audio package the same input is served.
+        let with_audio = AneMultimodalEmbedder::new(AneMultimodalOptions {
+            audio_package: Some("/not/read/until/first/use".into()),
+            ..options()
+        })
+        .unwrap();
+        assert!(with_audio.check(&audio).is_ok());
         assert!(embedder.check(&MultimodalInput::default()).is_err());
         let text_only = AneMultimodalEmbedder::new(AneMultimodalOptions {
             modalities: Some(vec![Modality::Text]),

@@ -120,6 +120,11 @@ struct ServeArgs {
     /// out is not loaded and is refused with 422.
     #[arg(long, value_delimiter = ',', requires = "multimodal")]
     modalities: Option<Vec<String>>,
+    /// With `--multimodal --device ane`: the directory of an audio package built
+    /// by `scripts/ane/build_embeddinggemma2_audio.py`. The Neural Engine serves
+    /// audio from a package of its own; without one it serves no audio.
+    #[arg(long, value_name = "DIR", requires = "multimodal")]
+    audio_package: Option<String>,
 }
 
 impl ServeArgs {
@@ -137,6 +142,7 @@ impl ServeArgs {
             dtype: self.dtype.clone(),
             cache_dir: None,
             modalities: self.modalities.clone(),
+            audio_package: self.audio_package.clone(),
         }
     }
 }
@@ -192,6 +198,7 @@ impl DiscoverArgs {
             dtype: self.dtype.clone(),
             cache_dir: None,
             modalities: None,
+            audio_package: None,
         };
         if let Some(state_dir) = &self.state_dir {
             return Ok(DaemonClient::from_state_dir(state_dir));
