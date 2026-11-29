@@ -114,15 +114,16 @@ struct ServeArgs {
     #[arg(long)]
     late: bool,
     /// With `--multimodal`: the towers to load, comma-separated from `text`,
-    /// `image`, `video` and `audio` (default: every tower the checkpoint has;
-    /// on `--device ane` the package has `text`, `image` and `video`, whose
-    /// frames go through the image tower). A modality left
+    /// `image`, `video` and `audio` (default: every tower the checkpoint has,
+    /// on `--device ane` too: video frames go through the image tower and the
+    /// audio package is fetched when the first clip comes). A modality left
     /// out is not loaded and is refused with 422.
     #[arg(long, value_delimiter = ',', requires = "multimodal")]
     modalities: Option<Vec<String>>,
     /// With `--multimodal --device ane`: the directory of an audio package built
     /// by `scripts/ane/build_embeddinggemma2_audio.py`. The Neural Engine serves
-    /// audio from a package of its own; without one it serves no audio.
+    /// audio from a package of its own; without this flag it uses the one
+    /// published for EmbeddingGemma 2.
     #[arg(long, value_name = "DIR", requires = "multimodal")]
     audio_package: Option<String>,
 }

@@ -70,13 +70,17 @@ fn audio_golden() -> AudioGolden {
 }
 
 /// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
-/// `scripts/ane/build_embeddinggemma2_audio.py`; none is published yet).
+/// `scripts/ane/build_embeddinggemma2_audio.py`), else the pinned Hub one.
 fn audio_package() -> Option<String> {
-    let package = std::env::var("INL_TEST_AUDIO_PACKAGE").ok();
-    if package.is_none() {
-        eprintln!("skipping: set INL_TEST_AUDIO_PACKAGE to a built audio package directory");
-    }
-    package
+    std::env::var("INL_TEST_AUDIO_PACKAGE").ok()
+}
+
+/// The flags that point the server at `INL_TEST_AUDIO_PACKAGE`, none when the package pinned for
+/// the model (fetched from the Hub) is the one under test.
+fn audio_args() -> Vec<String> {
+    audio_package()
+        .map(|package| vec!["--audio-package".to_string(), package])
+        .unwrap_or_default()
 }
 
 #[derive(Deserialize)]
@@ -229,7 +233,10 @@ async fn health_reports_the_neural_engine_text_and_image_towers() {
     assert_eq!(health["dtype"], "f16");
     assert_eq!(health["dimension"], 768);
     assert_eq!(health["model_id"], "google/embeddinggemma-2");
-    assert_eq!(health["modalities"], json!(["text", "image", "video"]));
+    assert_eq!(
+        health["modalities"],
+        json!(["text", "image", "video", "audio"])
+    );
 }
 
 #[tokio::test]
@@ -282,9 +289,8 @@ async fn images_text_and_both_over_http_match_the_fp32_reference() {
 #[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
 async fn audio_bad_video_and_bad_images_are_refused_with_a_message_and_the_server_stays_up() {
     let server = start(&[]).await;
-    // Audio has no tower on the Neural Engine; a video that is not a video is
-    // the client's error, with ffprobe's reason.
-    for (kind, needle) in [("audio", "audio"), ("video", "ffprobe")] {
+    // Undecodable audio and video are the client's error and say so.
+    for (kind, needle) in [("audio", "ffmpeg"), ("video", "ffprobe")] {
         let (status, body) = server
             .post(
                 "/v1/embeddings",
@@ -331,19 +337,27 @@ async fn unloading_the_weights_keeps_the_process_and_the_next_request_reloads() 
 
 #[tokio::test]
 #[ignore = "runs the real binary: refuses before loading anything"]
-async fn serving_the_audio_tower_on_the_neural_engine_fails_at_start() {
-    let state = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_inl"))
-        .args(["serve", "--multimodal", "--device", "ane", "--modalities"])
-        .arg("text,audio")
-        .arg("--state-dir")
-        .arg(state.path())
-        .output()
-        .unwrap();
-    assert!(!output.status.success(), "audio: started");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("audio package"), "{stderr}");
-    assert!(stderr.contains("Neural Engine"), "{stderr}");
+async fn audio_is_refused_by_name_when_its_tower_is_left_out() {
+    let server = start(&["--modalities", "text,image,video"]).await;
+    let health = server.health().await;
+    assert_eq!(health["modalities"], json!(["text", "image", "video"]));
+    let (status, body) = server
+        .post(
+            "/v1/embeddings",
+            json!({"input": [{"type": "audio", "data": base64::engine::general_purpose::STANDARD.encode(b"x")}]}),
+        )
+        .await;
+    // OpenAI /v1/embeddings maps invalid inputs to 400; /embed_multimodal returns 422.
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("audio"), "{body}");
+    let (status, body) = server
+        .post(
+            "/embed_multimodal",
+            json!({"inputs": [{"audios": [base64::engine::general_purpose::STANDARD.encode(b"x")]}]}),
+        )
+        .await;
+    assert_eq!(status, 422, "{body}");
+    assert!(body.to_string().contains("audio"), "{body}");
 }
 
 /// Same two bars as the library suite: the Metal engine on the same decoded
@@ -422,11 +436,9 @@ async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
 #[tokio::test]
 #[ignore = "runs the real server on the Neural Engine: downloads and compiles the package; needs an audio package"]
 async fn audio_over_http_matches_the_fp32_reference_and_health_lists_the_tower() {
-    let Some(package) = audio_package() else {
-        return;
-    };
     let golden = audio_golden();
-    let server = start(&["--audio-package", &package]).await;
+    let args = audio_args();
+    let server = start(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
     let health = server.health().await;
     assert_eq!(
         health["modalities"],

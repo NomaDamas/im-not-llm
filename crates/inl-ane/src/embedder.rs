@@ -15,7 +15,7 @@
 
 use crate::coreml::{self, Function};
 use crate::layout::{self, Call, Family, Segment, SPLADE_BLOCK};
-use crate::multimodal::{AudioRuntime, VisionRuntime};
+use crate::multimodal::{check_audio_tokens, AudioSlot, VisionRuntime};
 use crate::package::{self, FunctionSpec, Package, Part};
 use crate::table::TokenTable;
 use async_trait::async_trait;
@@ -122,8 +122,8 @@ pub(crate) struct Loaded {
     head: Head,
     /// The image half, when the engine serves images.
     pub(crate) vision: Option<VisionRuntime>,
-    /// The audio half, when the engine serves audio.
-    pub(crate) audio: Option<AudioRuntime>,
+    /// The audio half, when the engine serves audio; its package opens on the first clip.
+    pub(crate) audio: AudioSlot,
     /// Functions loaded so far, by length. A function is created on the first
     /// call that needs it: loading all of them (eight for SPLADE) costs about
     /// 2 s of a cold start, and a query only ever touches the smallest.
@@ -414,10 +414,10 @@ impl Loaded {
         } else {
             None
         };
-        let audio = match audio_package {
-            Some(path) => Some(AudioRuntime::load(path, &cache, &tokenizer)?),
-            None => None,
-        };
+        if audio_package.is_some() {
+            check_audio_tokens(&tokenizer)?;
+        }
+        let audio = AudioSlot::new(audio_package.map(String::from), cache.clone());
         let loaded = Self {
             family,
             tokenizer,
