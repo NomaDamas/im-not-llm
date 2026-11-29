@@ -35,6 +35,9 @@ use tokenizers::Tokenizer;
 pub const DEFAULT_MULTIMODAL_MAX_LENGTH: usize = 8192;
 /// Soft tokens an image gets when the options name no budget.
 pub const DEFAULT_MAX_SOFT_TOKENS: usize = 280;
+/// Soft tokens a video frame gets when the options name no budget (the
+/// reference processor's `video_processor` setting).
+pub const DEFAULT_MAX_VIDEO_SOFT_TOKENS: usize = 140;
 /// The image budgets the package has functions for.
 pub const SUPPORTED_SOFT_TOKENS: [usize; 3] = [70, 140, 280];
 /// The Matryoshka widths of the 768-d vector.
@@ -45,7 +48,7 @@ const FULL_DIM: usize = 768;
 const DEFAULT_MODEL: &str = "google/embeddinggemma-2";
 
 /// Settings of an [`AneMultimodalEmbedder`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AneMultimodalOptions {
     /// A known model id (`google/embeddinggemma-2`), its package repo, or a
     /// local package directory with a vision section.
@@ -57,8 +60,13 @@ pub struct AneMultimodalOptions {
     pub max_length: usize,
     /// Soft tokens per image: 70, 140 or 280. More is more detail and slower.
     pub max_soft_tokens: usize,
-    /// The towers to serve: `text` and `image` (the default is both). The
-    /// package has no video or audio tower, so those are refused.
+    /// Soft tokens per video frame: 70, 140 or 280 (the reference uses 140).
+    pub max_video_soft_tokens: usize,
+    /// Frames sampled per second of video (the reference uses 1).
+    pub video_fps: f64,
+    /// The towers to serve: `text`, `image` and `video` (the default is all
+    /// three; a video is its frames through the image tower, so it costs no
+    /// extra weights). The package has no audio tower, so that is refused.
     pub modalities: Option<Vec<Modality>>,
     /// Output width: 768, or a Matryoshka prefix of 512, 256 or 128 that is
     /// re-normalized.
@@ -74,6 +82,8 @@ impl Default for AneMultimodalOptions {
             cache_dir: None,
             max_length: DEFAULT_MULTIMODAL_MAX_LENGTH,
             max_soft_tokens: DEFAULT_MAX_SOFT_TOKENS,
+            max_video_soft_tokens: DEFAULT_MAX_VIDEO_SOFT_TOKENS,
+            video_fps: inl_vision::video::DEFAULT_FPS,
             modalities: None,
             output_dim: FULL_DIM,
             timeout_seconds: DEFAULT_TIMEOUT_SECONDS,
@@ -90,6 +100,18 @@ impl AneMultimodalOptions {
                 self.max_soft_tokens
             )));
         }
+        if !SUPPORTED_SOFT_TOKENS.contains(&self.max_video_soft_tokens) {
+            return Err(InlError::Config(format!(
+                "max_video_soft_tokens {} is not one of the Neural Engine budgets {SUPPORTED_SOFT_TOKENS:?}",
+                self.max_video_soft_tokens
+            )));
+        }
+        if !self.video_fps.is_finite() || self.video_fps <= 0.0 {
+            return Err(InlError::Config(format!(
+                "video_fps {} must be a positive number of frames per second",
+                self.video_fps
+            )));
+        }
         if !MATRYOSHKA_DIMS.contains(&self.output_dim) {
             return Err(InlError::Config(format!(
                 "output_dim {} is not a Matryoshka width {MATRYOSHKA_DIMS:?}",
@@ -99,18 +121,18 @@ impl AneMultimodalOptions {
         let wanted = self
             .modalities
             .clone()
-            .unwrap_or_else(|| vec![Modality::Text, Modality::Image]);
+            .unwrap_or_else(|| vec![Modality::Text, Modality::Image, Modality::Video]);
         let mut modalities = Vec::new();
         for modality in wanted {
             match modality {
-                Modality::Text | Modality::Image => {
+                Modality::Text | Modality::Image | Modality::Video => {
                     if !modalities.contains(&modality) {
                         modalities.push(modality);
                     }
                 }
                 other => {
                     return Err(InlError::Config(format!(
-                        "the Neural Engine package has no {} tower: it serves text and image (use --device metal for {})",
+                        "the Neural Engine package has no {} tower: it serves text, image and video (use --device metal for {})",
                         other.as_str(),
                         other.as_str()
                     )))
@@ -119,19 +141,27 @@ impl AneMultimodalOptions {
         }
         if !modalities.contains(&Modality::Text) {
             return Err(InlError::Config(
-                "the text tower is required: images are pooled by it".into(),
+                "the text tower is required: images and video frames are pooled by it".into(),
             ));
         }
         Ok(modalities)
     }
 }
 
-/// An EmbeddingGemma 2 embedder over text and images on the Neural Engine (a
-/// [`MultimodalEngine`]).
+/// Images and video frames both go through the vision functions; text alone
+/// never needs the image half of the package.
+fn needs_vision(modalities: &[Modality]) -> bool {
+    modalities.contains(&Modality::Image) || modalities.contains(&Modality::Video)
+}
+
+/// An EmbeddingGemma 2 embedder over text, images and video on the Neural
+/// Engine (a [`MultimodalEngine`]).
 pub struct AneMultimodalEmbedder {
     ane: Ane,
     modalities: Vec<Modality>,
     max_soft_tokens: usize,
+    max_video_soft_tokens: usize,
+    video_fps: f64,
     output_dim: usize,
 }
 
@@ -139,7 +169,7 @@ impl AneMultimodalEmbedder {
     /// Nothing is read or loaded until the first call.
     pub fn new(options: AneMultimodalOptions) -> Result<Self> {
         let modalities = options.validate()?;
-        let with_vision = modalities.contains(&Modality::Image);
+        let with_vision = needs_vision(&modalities);
         let ane = Ane::new(
             AneOptions {
                 id: options.id,
@@ -154,6 +184,8 @@ impl AneMultimodalEmbedder {
             ane,
             modalities,
             max_soft_tokens: options.max_soft_tokens,
+            max_video_soft_tokens: options.max_video_soft_tokens,
+            video_fps: options.video_fps,
             output_dim: options.output_dim,
         })
     }
@@ -174,10 +206,9 @@ impl AneMultimodalEmbedder {
 
     /// Refuse what this engine cannot serve before anything loads.
     fn check(&self, input: &MultimodalInput) -> Result<()> {
-        if !input.videos.is_empty() {
+        if !input.videos.is_empty() && !self.modalities.contains(&Modality::Video) {
             return Err(InlError::InvalidInput(
-                "video is not supported on the Neural Engine: the package has no video tower (use --device metal)"
-                    .into(),
+                "video input is not enabled: serve with the video modality".into(),
             ));
         }
         if !input.audios.is_empty() {
@@ -191,9 +222,9 @@ impl AneMultimodalEmbedder {
                 "image input is not enabled: serve with the image modality".into(),
             ));
         }
-        if input.text.is_none() && input.images.is_empty() {
+        if input.text.is_none() && input.images.is_empty() && input.videos.is_empty() {
             return Err(InlError::InvalidInput(
-                "an input has neither text nor an image".into(),
+                "an input has neither text nor media".into(),
             ));
         }
         Ok(())
@@ -209,54 +240,69 @@ impl AneMultimodalEmbedder {
         ANE_DEADLINE.ensure_healthy("ANE embedding")?;
         let loaded = self.ane.loaded().await?;
         let budget = self.max_soft_tokens;
+        let video_budget = self.max_video_soft_tokens;
 
-        // Images: decode, resize and patchify off the device, then one vision
-        // call each (the gate is taken per call, as for text, so a request of
-        // many images does not starve a short query behind it).
-        let sources: Vec<Vec<u8>> = inputs
+        // Media: decode, resize and patchify off the device (a video is
+        // sampled into frames first), then one vision call each. The gate is
+        // taken per call, as for text, so a request of many frames does not
+        // starve a short query behind it.
+        let images: Vec<Vec<u8>> = inputs
             .iter()
             .flat_map(|input| input.images.iter().map(|image| image.bytes.clone()))
             .collect();
-        let feeds = if sources.is_empty() {
-            Vec::new()
+        let videos: Vec<Vec<u8>> = inputs
+            .iter()
+            .flat_map(|input| input.videos.iter().map(|video| video.bytes.clone()))
+            .collect();
+        let media = if images.is_empty() && videos.is_empty() {
+            PreparedMedia::default()
         } else {
             let preparing = Arc::clone(&loaded);
+            let fps = self.video_fps;
             ANE_DEADLINE
-                .run("ANE image preprocessing", self.ane.budget(), move || {
-                    preparing.feeds(&sources, budget)
+                .run("ANE media preprocessing", self.ane.budget(), move || {
+                    preparing.prepare_media(&images, budget, &videos, video_budget, fps)
                 })
                 .await?
         };
-        let mut soft: Vec<(Vec<f16>, usize)> = Vec::with_capacity(feeds.len());
-        for feed in feeds {
-            let _gate = self.ane.gate.lock().await;
-            let running = Arc::clone(&loaded);
-            let tokens = feed.tokens;
-            let rows = ANE_DEADLINE
-                .run("ANE image embedding", self.ane.budget(), move || {
-                    running.run_image(budget, &feed)
-                })
-                .await?;
-            soft.push((rows, tokens));
+        let mut soft_images: Vec<(Vec<f16>, usize)> = Vec::with_capacity(media.images.len());
+        for feed in media.images {
+            soft_images.push(self.encode(&loaded, budget, feed).await?);
+        }
+        let mut soft_videos: Vec<Vec<(Vec<f16>, usize)>> = Vec::with_capacity(media.videos.len());
+        for frames in media.videos {
+            let mut encoded = Vec::with_capacity(frames.len());
+            for feed in frames {
+                encoded.push(self.encode(&loaded, video_budget, feed).await?);
+            }
+            soft_videos.push(encoded);
         }
 
         // Text: expand each input's placeholders, tokenize, and lay the token
         // and soft-token rows out as the text function's `inputs_embeds`.
-        let mut next = 0;
+        let (mut next_image, mut next_video) = (0, 0);
         let mut prepared = Vec::with_capacity(inputs.len());
         for input in &inputs {
-            let images = &soft[next..next + input.images.len()];
-            next += input.images.len();
-            let text = input
-                .text
-                .clone()
-                .unwrap_or_else(|| vision::placeholders_only(input.images.len()));
-            let counts: Vec<usize> = images.iter().map(|(_, tokens)| *tokens).collect();
-            let rows: Vec<f16> = images
+            let own_images = &soft_images[next_image..next_image + input.images.len()];
+            next_image += input.images.len();
+            let own_videos = &soft_videos[next_video..next_video + input.videos.len()];
+            next_video += input.videos.len();
+            let text = input.text.clone().unwrap_or_else(|| {
+                vision::placeholders_only(input.images.len(), input.videos.len())
+            });
+            let image_counts: Vec<usize> = own_images.iter().map(|(_, tokens)| *tokens).collect();
+            let video_counts: Vec<Vec<usize>> = own_videos
                 .iter()
-                .flat_map(|(rows, tokens)| rows[..tokens * POSITION_ROW].iter().copied())
+                .map(|frames| frames.iter().map(|(_, tokens)| *tokens).collect())
                 .collect();
-            prepared.push((text, counts, rows));
+            let rows_of =
+                |soft: &(Vec<f16>, usize)| -> Vec<f16> { soft.0[..soft.1 * POSITION_ROW].to_vec() };
+            let image_rows: Vec<f16> = own_images.iter().flat_map(rows_of).collect();
+            let video_rows: Vec<f16> = own_videos
+                .iter()
+                .flat_map(|frames| frames.iter().flat_map(rows_of))
+                .collect();
+            prepared.push((text, image_counts, video_counts, image_rows, video_rows));
         }
         let building = Arc::clone(&loaded);
         let rows = Arc::new(
@@ -264,7 +310,9 @@ impl AneMultimodalEmbedder {
                 .run("ANE tokenization", self.ane.budget(), move || {
                     prepared
                         .iter()
-                        .map(|(text, counts, soft)| building.input_rows(text, counts, soft))
+                        .map(|(text, images, videos, image_rows, video_rows)| {
+                            building.input_rows(text, images, videos, image_rows, video_rows)
+                        })
                         .collect::<Result<Vec<Vec<f16>>>>()
                 })
                 .await?,
@@ -280,8 +328,10 @@ impl AneMultimodalEmbedder {
             let running = Arc::clone(&loaded);
             let call_rows = Arc::clone(&rows);
             let dimension = loaded.dimension;
+            let budget_of_call =
+                call_budget(self.ane.budget(), !loaded.text_function_loaded(call.length));
             let out = ANE_DEADLINE
-                .run("ANE embedding", self.ane.budget(), move || {
+                .run("ANE embedding", budget_of_call, move || {
                     let out = running.run_rows(&call, &call_rows)?;
                     Ok((call, out))
                 })
@@ -295,6 +345,45 @@ impl AneMultimodalEmbedder {
             truncate_and_normalize(vector, self.output_dim);
         }
         Ok(vectors)
+    }
+}
+
+impl AneMultimodalEmbedder {
+    /// One vision call under the gate: the soft tokens of `feed` and how many
+    /// rows of the result are real.
+    async fn encode(
+        &self,
+        loaded: &Arc<Loaded>,
+        budget: usize,
+        feed: VisionFeed,
+    ) -> Result<(Vec<f16>, usize)> {
+        let _gate = self.ane.gate.lock().await;
+        let running = Arc::clone(loaded);
+        let tokens = feed.tokens;
+        let budget_of_call = call_budget(self.ane.budget(), !loaded.vision_function_loaded(budget));
+        let rows = ANE_DEADLINE
+            .run("ANE image embedding", budget_of_call, move || {
+                running.run_image(budget, &feed)
+            })
+            .await?;
+        Ok((rows, tokens))
+    }
+}
+
+/// Time a function's first call may take beyond the usual deadline: the Neural
+/// Engine compiles each function for this Mac the first time it loads (minutes
+/// for the long text functions), which is not a hang. A call that exceeds its
+/// deadline cannot be cancelled and wedges every ANE call in the process, so a
+/// compile must not be mistaken for one.
+const FIRST_LOAD_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// The deadline of one call: `base`, plus the compile allowance when the
+/// function it runs is not loaded yet.
+fn call_budget(base: std::time::Duration, first_load: bool) -> std::time::Duration {
+    if first_load {
+        base + FIRST_LOAD_ALLOWANCE
+    } else {
+        base
     }
 }
 
@@ -343,6 +432,14 @@ pub(crate) struct VisionRuntime {
     /// Vision functions loaded so far, by budget; each is created by the
     /// first image that needs it and kept only once its self-test passed.
     functions: Mutex<BTreeMap<usize, Function>>,
+}
+
+/// The vision inputs of a request's media: one per image, and per video one per
+/// sampled frame.
+#[derive(Default)]
+pub(crate) struct PreparedMedia {
+    images: Vec<VisionFeed>,
+    videos: Vec<Vec<VisionFeed>>,
 }
 
 /// The inputs a vision function takes, by name.
@@ -408,6 +505,13 @@ impl VisionRuntime {
 }
 
 impl Loaded {
+    /// Whether vision function `budget` is already loaded.
+    pub(crate) fn vision_function_loaded(&self, budget: usize) -> bool {
+        self.vision
+            .as_ref()
+            .is_some_and(|vision| vision.functions.lock().contains_key(&budget))
+    }
+
     fn vision(&self) -> Result<&VisionRuntime> {
         self.vision.as_ref().ok_or_else(|| {
             InlError::InvalidInput(
@@ -416,18 +520,48 @@ impl Loaded {
         })
     }
 
-    /// Decode, resize and patchify every image for `budget` and build its
+    /// Decode, resize and patchify every image for `budget` and every frame of
+    /// every video (sampled at `fps`, at most the reference cap, fewer when the
+    /// frames would not fit the context) for `video_budget`, and build their
     /// vision inputs. Needs no device.
-    pub(crate) fn feeds(&self, sources: &[Vec<u8>], budget: usize) -> Result<Vec<VisionFeed>> {
+    pub(crate) fn prepare_media(
+        &self,
+        images: &[Vec<u8>],
+        budget: usize,
+        videos: &[Vec<u8>],
+        video_budget: usize,
+        fps: f64,
+    ) -> Result<PreparedMedia> {
         let vision = self.vision()?;
-        vision.manifest.function(budget)?;
-        sources
-            .iter()
-            .map(|bytes| {
+        let max_frames = vision::video_frame_limit(self.max_length, video_budget);
+        let mut prepared = PreparedMedia::default();
+        if !images.is_empty() {
+            vision.manifest.function(budget)?;
+            for bytes in images {
                 let image = inl_vision::preprocess::preprocess(bytes, budget)?;
-                vision::feed(&image, budget, &vision.table)
-            })
-            .collect()
+                prepared
+                    .images
+                    .push(vision::feed(&image, budget, &vision.table)?);
+            }
+        }
+        if !videos.is_empty() {
+            vision.manifest.function(video_budget)?;
+            for bytes in videos {
+                let frames = inl_vision::video::extract_frames(bytes, fps, max_frames)?;
+                if frames.is_empty() {
+                    return Err(InlError::InvalidInput(
+                        "the video decoded to zero frames".into(),
+                    ));
+                }
+                let mut feeds = Vec::with_capacity(frames.len());
+                for frame in &frames {
+                    let image = inl_vision::preprocess_rgb(frame, video_budget)?;
+                    feeds.push(vision::feed(&image, video_budget, &vision.table)?);
+                }
+                prepared.videos.push(feeds);
+            }
+        }
+        Ok(prepared)
     }
 
     /// The `inputs_embeds` rows of one input: `text` with its placeholders
@@ -438,10 +572,12 @@ impl Loaded {
     pub(crate) fn input_rows(
         &self,
         text: &str,
-        counts: &[usize],
-        soft: &[f16],
+        images: &[usize],
+        videos: &[Vec<usize>],
+        image_rows: &[f16],
+        video_rows: &[f16],
     ) -> Result<Vec<f16>> {
-        let expanded = vision::expand_placeholders(text, counts)?;
+        let expanded = vision::expand_placeholders(text, images, videos)?;
         let encoding = self
             .tokenizer
             .encode(expanded.as_str(), true)
@@ -459,7 +595,7 @@ impl Loaded {
                 self.max_length
             )));
         }
-        vision::assemble_rows(&self.table, ids, soft)
+        vision::assemble_rows(&self.table, ids, image_rows, video_rows)
     }
 
     /// The soft tokens of one image: its first `feed.tokens` rows of the
@@ -629,8 +765,14 @@ mod tests {
     #[test]
     fn the_default_serves_text_and_images_at_the_full_width() {
         let modalities = options().validate().unwrap();
-        assert_eq!(modalities, [Modality::Text, Modality::Image]);
+        // A video is its frames through the image tower: it costs no extra weights.
+        assert_eq!(
+            modalities,
+            [Modality::Text, Modality::Image, Modality::Video]
+        );
         assert_eq!(options().max_soft_tokens, 280);
+        assert_eq!(options().max_video_soft_tokens, 140);
+        assert_eq!(options().video_fps, 1.0);
         assert_eq!(options().output_dim, 768);
         assert_eq!(options().max_length, 8192);
     }
@@ -678,18 +820,56 @@ mod tests {
     }
 
     #[test]
-    fn video_and_audio_towers_are_refused_because_the_package_has_none() {
-        for other in [Modality::Video, Modality::Audio] {
+    fn the_audio_tower_is_refused_because_the_package_has_none() {
+        let error = AneMultimodalOptions {
+            modalities: Some(vec![Modality::Text, Modality::Audio]),
+            ..options()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("audio"), "{error}");
+        assert!(error.contains("Neural Engine"), "{error}");
+    }
+
+    #[test]
+    fn a_video_budget_is_one_of_the_package_budgets_and_the_rate_is_positive() {
+        for budget in [0, 100, 560] {
             let error = AneMultimodalOptions {
-                modalities: Some(vec![Modality::Text, other]),
+                max_video_soft_tokens: budget,
                 ..options()
             }
             .validate()
             .unwrap_err()
             .to_string();
-            assert!(error.contains(other.as_str()), "{error}");
-            assert!(error.contains("Neural Engine"), "{error}");
+            assert!(error.contains("70, 140, 280"), "{budget}: {error}");
         }
+        for budget in SUPPORTED_SOFT_TOKENS {
+            assert!(AneMultimodalOptions {
+                max_video_soft_tokens: budget,
+                ..options()
+            }
+            .validate()
+            .is_ok());
+        }
+        for fps in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                AneMultimodalOptions {
+                    video_fps: fps,
+                    ..options()
+                }
+                .validate()
+                .is_err(),
+                "fps {fps}"
+            );
+        }
+    }
+
+    #[test]
+    fn images_and_videos_both_need_the_vision_half_and_text_alone_does_not() {
+        assert!(needs_vision(&[Modality::Text, Modality::Image]));
+        assert!(needs_vision(&[Modality::Text, Modality::Video]));
+        assert!(!needs_vision(&[Modality::Text]));
     }
 
     #[test]
@@ -722,6 +902,15 @@ mod tests {
     }
 
     #[test]
+    fn a_function_not_loaded_yet_gets_time_to_compile_for_the_neural_engine() {
+        // Compiling a function for the Neural Engine takes minutes and is not a
+        // hang: the first call of a function may take far longer than a warm one.
+        let base = std::time::Duration::from_secs(120);
+        assert_eq!(call_budget(base, false), base);
+        assert!(call_budget(base, true) >= base + std::time::Duration::from_secs(300));
+    }
+
+    #[test]
     fn truncation_keeps_the_first_values_at_unit_length() {
         let mut vector = vec![0.6f32, 0.8, 0.0, 0.0];
         truncate_and_normalize(&mut vector, 2);
@@ -743,7 +932,15 @@ mod tests {
             videos: vec![media.clone()],
             ..Default::default()
         };
-        assert!(embedder
+        // Video is served by default (its frames go through the image tower) ...
+        assert!(embedder.check(&video).is_ok());
+        // ... and refused by name when the tower was left out.
+        let no_video = AneMultimodalEmbedder::new(AneMultimodalOptions {
+            modalities: Some(vec![Modality::Text, Modality::Image]),
+            ..options()
+        })
+        .unwrap();
+        assert!(no_video
             .check(&video)
             .unwrap_err()
             .to_string()

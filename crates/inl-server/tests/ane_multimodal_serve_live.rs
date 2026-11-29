@@ -36,6 +36,28 @@ struct QueryGolden {
 }
 
 #[derive(Deserialize)]
+struct VideoCase {
+    name: String,
+    video: String,
+    text: Option<String>,
+    fps: f64,
+    embedding: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct VideoGolden {
+    cases: Vec<VideoCase>,
+}
+
+fn video_golden() -> VideoGolden {
+    serde_json::from_slice(&std::fs::read(fixtures().join("golden_video.json")).unwrap()).unwrap()
+}
+
+fn video_b64(name: &str) -> String {
+    base64::engine::general_purpose::STANDARD.encode(std::fs::read(fixtures().join(name)).unwrap())
+}
+
+#[derive(Deserialize)]
 struct Golden {
     images: Vec<ImageGolden>,
     text_image: TextImageGolden,
@@ -185,7 +207,7 @@ async fn health_reports_the_neural_engine_text_and_image_towers() {
     assert_eq!(health["dtype"], "f16");
     assert_eq!(health["dimension"], 768);
     assert_eq!(health["model_id"], "google/embeddinggemma-2");
-    assert_eq!(health["modalities"], json!(["text", "image"]));
+    assert_eq!(health["modalities"], json!(["text", "image", "video"]));
 }
 
 #[tokio::test]
@@ -236,9 +258,11 @@ async fn images_text_and_both_over_http_match_the_fp32_reference() {
 
 #[tokio::test]
 #[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
-async fn video_audio_and_bad_images_are_refused_with_a_message_and_the_server_stays_up() {
+async fn audio_bad_video_and_bad_images_are_refused_with_a_message_and_the_server_stays_up() {
     let server = start(&[]).await;
-    for kind in ["video", "audio"] {
+    // Audio has no tower on the Neural Engine; a video that is not a video is
+    // the client's error, with ffprobe's reason.
+    for (kind, needle) in [("audio", "audio"), ("video", "ffprobe")] {
         let (status, body) = server
             .post(
                 "/v1/embeddings",
@@ -247,7 +271,7 @@ async fn video_audio_and_bad_images_are_refused_with_a_message_and_the_server_st
             .await;
         assert!((400..500).contains(&status), "{kind}: {status} {body}");
         assert!(
-            body.to_string().to_lowercase().contains(kind),
+            body.to_string().to_lowercase().contains(needle),
             "{kind}: {body}"
         );
     }
@@ -285,19 +309,90 @@ async fn unloading_the_weights_keeps_the_process_and_the_next_request_reloads() 
 
 #[tokio::test]
 #[ignore = "runs the real binary: refuses before loading anything"]
-async fn serving_the_video_or_audio_tower_on_the_neural_engine_fails_at_start() {
-    for tower in ["video", "audio"] {
-        let state = tempfile::tempdir().unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_inl"))
-            .args(["serve", "--multimodal", "--device", "ane", "--modalities"])
-            .arg(format!("text,{tower}"))
-            .arg("--state-dir")
-            .arg(state.path())
-            .output()
-            .unwrap();
-        assert!(!output.status.success(), "{tower}: started");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(tower), "{tower}: {stderr}");
-        assert!(stderr.contains("Neural Engine"), "{tower}: {stderr}");
+async fn serving_the_audio_tower_on_the_neural_engine_fails_at_start() {
+    let state = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_inl"))
+        .args(["serve", "--multimodal", "--device", "ane", "--modalities"])
+        .arg("text,audio")
+        .arg("--state-dir")
+        .arg(state.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "audio: started");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("audio"), "{stderr}");
+    assert!(stderr.contains("Neural Engine"), "{stderr}");
+}
+
+/// Same two bars as the library suite: the Metal engine on the same decoded
+/// frames always, and the fp32 golden whenever Metal reproduces it (this
+/// machine's ffmpeg decodes the clip differently from the reference, so
+/// Metal itself gets 0.9958 on it).
+#[tokio::test]
+#[ignore = "runs the real server on the Neural Engine: downloads and compiles the package; needs ffmpeg and Metal"]
+async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
+    // The default frame rate and budget: the golden cases that use them.
+    let cases: Vec<VideoCase> = video_golden()
+        .cases
+        .into_iter()
+        .filter(|case| case.fps == 1.0 && case.video == "video_clip.mp4")
+        .collect();
+    assert_eq!(cases.len(), 2, "the plain and the interleaved case");
+    let metal = inl_vision::MultimodalEmbedder::new(
+        inl_vision::MultimodalOptions::default()
+            .with_id("google/embeddinggemma-2")
+            .with_device(inl_vision::DeviceSpec::parse(Some("metal")).unwrap()),
+    );
+    let server = start(&[]).await;
+    for case in cases {
+        let bytes = std::fs::read(fixtures().join(&case.video)).unwrap();
+        let (status, body) = match &case.text {
+            // Video only: an OpenAI item.
+            None => {
+                server
+                    .post(
+                        "/v1/embeddings",
+                        json!({"input": [{"type": "video", "data": video_b64(&case.video)}]}),
+                    )
+                    .await
+            }
+            // Text with a video in it: the multimodal route.
+            Some(text) => {
+                server
+                    .post(
+                        "/embed_multimodal",
+                        json!({"inputs": [{"text": text, "videos": [video_b64(&case.video)]}]}),
+                    )
+                    .await
+            }
+        };
+        assert_eq!(status, 200, "{}: {body}", case.name);
+        let ane = vectors(&body).remove(0);
+        let reference = inl_core::MultimodalEngine::embed(
+            &metal,
+            vec![inl_core::MultimodalInput {
+                text: case.text.clone(),
+                videos: vec![inl_core::MediaBytes { bytes, mime: None }],
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        let against_metal = cosine(&ane, &reference);
+        let metal_golden = cosine(&reference, &case.embedding);
+        eprintln!(
+            "video case {}: ane~metal {against_metal:.6}, metal~golden {metal_golden:.6}",
+            case.name
+        );
+        assert!(against_metal >= 0.9999, "{}: {against_metal}", case.name);
+        if metal_golden >= 0.9999 {
+            let cos = cosine(&ane, &case.embedding);
+            assert!(cos >= MIN_COSINE, "{}: cosine {cos}", case.name);
+        } else {
+            eprintln!(
+                "  NOTE: Metal does not reproduce the golden here (decoder); golden not asserted"
+            );
+        }
     }
 }
