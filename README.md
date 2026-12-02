@@ -344,9 +344,23 @@ processor joins them). Video is decoded with `ffmpeg` + `ffprobe` (on `PATH`, or
 (`video_fps`), at most 32 frames per video (longer clips are resampled
 uniformly), fewer if the frames would not fit the 8192-token context. Audio (WAV, MP3, FLAC, ... anything
 `ffmpeg` reads) is resampled to 16 kHz mono and cut at 30 s (750 soft tokens,
-one per 40 ms). Image token budget (70 / 140 / 280 / 560 / 1120) trades speed
+one per 40 ms; everything after the first 30 s is dropped). Image token budget (70 / 140 / 280 / 560 / 1120) trades speed
 for detail. `--modalities` skips loading the vision tower
 (no `image`, no `video`) or the audio tower (no `audio`) and their memory.
+
+### Long audio and video: window them in the client
+
+One request is one vector, and the model reads a bounded slice: **audio only the first
+30 s** (the rest is dropped, not an error), and **video at most 32 frames** taken
+uniformly over the *whole* file, so a 1 h video is one frame per ~2 min and a 10 min one
+about one per 19 s. Neither is a search index of a long recording. The `inl` API does
+not window for you (it returns one vector per input); cut the file into time windows,
+embed each window as its own input, and keep `(file, start, end)` next to each vector so
+a hit can be opened at the right second. The shape that works with these limits is
+windows of at most 30 s (audio: one `audio` input per window; video: one `video` input
+per window, 1 frame per second, so at most 30 frames) with a few seconds of overlap, so
+a sentence or an event on a boundary is whole in one window. MinSync does this when it
+indexes audio and video files.
 
 The vision tower keeps position lookup, padding masks and pooled hidden states
 on the device. Axial RoPE uses fused rotary kernels; its frequency table is
