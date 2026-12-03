@@ -666,7 +666,15 @@ where
     F: Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync + 'static,
 {
     let index_batches = batches.into_iter().map(|r| r.collect()).collect();
-    embed_in_sorted_batches(deadline, gate, batch_timeout, texts, index_batches, embed_batch).await
+    embed_in_sorted_batches(
+        deadline,
+        gate,
+        batch_timeout,
+        texts,
+        index_batches,
+        embed_batch,
+    )
+    .await
 }
 
 /// Execute length-sorted micro-batches and scatter their outputs back into
@@ -1425,7 +1433,10 @@ mod tests {
                 .unwrap()
                 .remove(0);
             let dot: f32 = batched[i].iter().zip(&alone).map(|(a, b)| a * b).sum();
-            assert!(dot > 0.99999, "row {i} drifted after sorted batching: {dot}");
+            assert!(
+                dot > 0.99999,
+                "row {i} drifted after sorted batching: {dot}"
+            );
         }
     }
 }

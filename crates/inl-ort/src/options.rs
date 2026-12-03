@@ -405,13 +405,19 @@ mod tests {
             server.providers,
             vec![Provider::Cuda, Provider::DirectMl, Provider::Cpu]
         );
-        assert_eq!(server.precisions, vec![OrtPrecision::Fp16, OrtPrecision::Fp32]);
+        assert_eq!(
+            server.precisions,
+            vec![OrtPrecision::Fp16, OrtPrecision::Fp32]
+        );
         assert_eq!(server.fallback, None);
 
         let consumer = plan(OrtDevice::Auto, OrtPrecision::Auto, true).unwrap();
         assert_eq!(consumer.provider, Provider::DirectMl);
         assert_eq!(consumer.providers, vec![Provider::DirectMl, Provider::Cpu]);
-        assert_eq!(consumer.precisions, vec![OrtPrecision::Fp16, OrtPrecision::Fp32]);
+        assert_eq!(
+            consumer.precisions,
+            vec![OrtPrecision::Fp16, OrtPrecision::Fp32]
+        );
         assert_eq!(consumer.fallback, None);
 
         let cpu = plan(OrtDevice::Auto, OrtPrecision::Auto, false).unwrap();
@@ -492,7 +498,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.provider, Provider::Cpu);
-        assert_eq!(plan.precisions, vec![OrtPrecision::Fp32, OrtPrecision::Fp16]);
+        assert_eq!(
+            plan.precisions,
+            vec![OrtPrecision::Fp32, OrtPrecision::Fp16]
+        );
         assert_eq!(plan.fallback, None);
     }
 

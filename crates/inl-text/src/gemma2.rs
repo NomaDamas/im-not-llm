@@ -1197,12 +1197,9 @@ mod tests {
                 .unwrap(),
             AttentionBackend::Eager
         );
-        assert!(resolve_gemma2_backend(
-            AttentionRequest::Fused,
-            &Device::Cpu,
-            DType::F32,
-            &config
-        )
-        .is_err());
+        assert!(
+            resolve_gemma2_backend(AttentionRequest::Fused, &Device::Cpu, DType::F32, &config)
+                .is_err()
+        );
     }
 }

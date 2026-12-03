@@ -70,8 +70,9 @@ fn build_session(
         Provider::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                builder = builder
-                    .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])?;
+                builder = builder.with_execution_providers([ort::ep::CUDA::default()
+                    .build()
+                    .error_on_failure()])?;
             }
         }
         Provider::DirectMl => {
