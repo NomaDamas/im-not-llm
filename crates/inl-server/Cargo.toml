@@ -1,7 +1,7 @@
 [package]
 name = "inl-server"
 description = "Loopback HTTP daemon and lifecycle API for im-not-llm engines"
-version = "0.3.4"
+version = "0.4.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -21,6 +21,8 @@ cuda = ["inl-core/cuda", "inl-sparse/cuda", "inl-late/cuda", "inl-text?/cuda", "
 cudnn = ["inl-core/cudnn", "inl-sparse/cudnn", "inl-late/cudnn", "inl-text?/cudnn", "inl-vision?/cudnn"]
 accelerate = ["inl-core/accelerate", "inl-sparse/accelerate", "inl-late/accelerate", "inl-text?/accelerate", "inl-vision?/accelerate"]
 mkl = ["inl-core/mkl", "inl-sparse/mkl", "inl-late/mkl", "inl-text?/mkl", "inl-vision?/mkl"]
+ort = ["dep:inl-ort"]
+directml = ["ort", "inl-ort/directml"]
 
 [dependencies]
 inl-core.workspace = true
@@ -29,6 +31,7 @@ inl-late.workspace = true
 inl-sparse.workspace = true
 inl-vision = { workspace = true, optional = true }
 inl-ane = { workspace = true, optional = true }
+inl-ort = { workspace = true, optional = true }
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true

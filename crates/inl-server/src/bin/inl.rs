@@ -93,7 +93,7 @@ struct ServeArgs {
     /// Hub repo id or local directory to serve.
     #[arg(long)]
     model: Option<String>,
-    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, text models with a package; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
+    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, models with a package: text, and with `--multimodal` text and images; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
     #[arg(long)]
     device: Option<String>,
     /// `auto`, `f32`, `f16` or `bf16`.
@@ -114,10 +114,18 @@ struct ServeArgs {
     #[arg(long)]
     late: bool,
     /// With `--multimodal`: the towers to load, comma-separated from `text`,
-    /// `image`, `video` and `audio` (default: every tower the checkpoint has).
-    /// A modality left out is not loaded and is refused with 422.
+    /// `image`, `video` and `audio` (default: every tower the checkpoint has,
+    /// on `--device ane` too: video frames go through the image tower and the
+    /// audio package is fetched when the first clip comes). A modality left
+    /// out is not loaded and is refused with 422.
     #[arg(long, value_delimiter = ',', requires = "multimodal")]
     modalities: Option<Vec<String>>,
+    /// With `--multimodal --device ane`: the directory of an audio package built
+    /// by `scripts/ane/build_embeddinggemma2_audio.py`. The Neural Engine serves
+    /// audio from a package of its own; without this flag it uses the one
+    /// published for EmbeddingGemma 2.
+    #[arg(long, value_name = "DIR", requires = "multimodal")]
+    audio_package: Option<String>,
 }
 
 impl ServeArgs {
@@ -135,6 +143,7 @@ impl ServeArgs {
             dtype: self.dtype.clone(),
             cache_dir: None,
             modalities: self.modalities.clone(),
+            audio_package: self.audio_package.clone(),
         }
     }
 }
@@ -149,7 +158,7 @@ struct DiscoverArgs {
     /// dtype and kind need not be repeated: the server is found by model.
     #[arg(long)]
     model: Option<String>,
-    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, text models with a package; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
+    /// `auto`, `cpu`, `metal`, `cuda`, or `ane` (Apple Neural Engine, models with a package: text, and with `--multimodal` text and images; the default on Apple silicon for Qwen3 and KURE-Sparse-nano).
     #[arg(long)]
     device: Option<String>,
     /// `auto`, `f32`, `f16` or `bf16`.
@@ -190,6 +199,7 @@ impl DiscoverArgs {
             dtype: self.dtype.clone(),
             cache_dir: None,
             modalities: None,
+            audio_package: None,
         };
         if let Some(state_dir) = &self.state_dir {
             return Ok(DaemonClient::from_state_dir(state_dir));

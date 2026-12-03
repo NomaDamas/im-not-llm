@@ -1703,13 +1703,14 @@ dependencies = [
 
 [[package]]
 name = "inl-ane"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "half",
  "hex",
  "inl-core",
  "inl-sparse",
+ "inl-vision",
  "memmap2",
  "objc2",
  "objc2-core-ml",
@@ -1779,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "inl-server"
-version = "0.3.4"
+version = "0.4.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1790,6 +1791,7 @@ dependencies = [
  "inl-ane",
  "inl-core",
  "inl-late",
+ "inl-ort",
  "inl-sparse",
  "inl-text",
  "inl-vision",
@@ -1806,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "inl-sparse"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "async-trait",
  "candle-core",

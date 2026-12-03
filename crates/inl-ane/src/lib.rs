@@ -1,5 +1,5 @@
-//! Dense and learned-sparse text embeddings on the Apple Neural Engine
-//! through Core ML.
+//! Dense and learned-sparse text embeddings, and EmbeddingGemma 2 image
+//! embeddings, on the Apple Neural Engine through Core ML.
 //!
 //! The model runs as a precompiled Core ML package (fp16 graphs, one function
 //! per sequence length; texts shorter than a function are packed together
@@ -13,14 +13,19 @@
 //! (`package`) and the token table (`table`) are plain Rust; Core ML itself
 //! (`coreml`, [`AneEmbedder`], [`AneSparseEncoder`]) exists on macOS only.
 
+mod audio;
+mod audio_package;
 mod layout;
 mod package;
 mod table;
+mod vision;
 
 #[cfg(target_os = "macos")]
 mod coreml;
 #[cfg(target_os = "macos")]
 mod embedder;
+#[cfg(target_os = "macos")]
+mod multimodal;
 
 pub use layout::Family;
 pub use package::{KnownPackage, KNOWN_PACKAGES};
@@ -28,6 +33,11 @@ pub use package::{KnownPackage, KNOWN_PACKAGES};
 #[cfg(target_os = "macos")]
 pub use embedder::{
     AneEmbedder, AneOptions, AneSparseEncoder, DEFAULT_MAX_LENGTH, DEFAULT_TIMEOUT_SECONDS,
+};
+#[cfg(target_os = "macos")]
+pub use multimodal::{
+    AneMultimodalEmbedder, AneMultimodalOptions, DEFAULT_MAX_SOFT_TOKENS,
+    DEFAULT_MAX_VIDEO_SOFT_TOKENS, DEFAULT_MULTIMODAL_MAX_LENGTH, SUPPORTED_SOFT_TOKENS,
 };
 
 /// The pinned package of `model` (a checkpoint id or its package repo).

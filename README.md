@@ -15,9 +15,9 @@ Use it two ways, both backed by the same engines:
 ## Install
 
 ```sh
-cargo install inl-server --version 0.3.4 --locked
+cargo install inl-server --version 0.4.0 --locked
 # NVIDIA host with the CUDA toolkit installed:
-cargo install inl-server --version 0.3.4 --locked --features cuda
+cargo install inl-server --version 0.4.0 --locked --features cuda
 ```
 
 For Rust applications:
@@ -48,6 +48,7 @@ kernel compatibility patch described in `docs/DEVICES.md`.
 | `nlpai-lab/KURE-Sparse-nano` | `inl-sparse` | 36282-term sparse | f32 on every device (f16 changes which terms clear the threshold) |
 | `nlpai-lab/KURE-Sparse-nano` (`--device ane`, the default on Apple silicon) | `inl-ane` | 36282-term sparse | Apple Neural Engine, fp16 Core ML package (below) |
 | `google/embeddinggemma-2` (image, video, audio, interleaved) | `inl-vision` | 768-d dense, same space as the text tower | f32 or bf16 (bf16 on a GPU only); never f16 |
+| `google/embeddinggemma-2` (text, image, video and audio, `--multimodal --device ane`) | `inl-ane` | 768-d dense, same space as the text tower | Apple Neural Engine, fp16 Core ML packages (below); audio from a package of its own (`--audio-package`) |
 | `perplexity-ai/pplx-embed-v2-late-0.6b` | `inl-late` | one 128-d vector per token | f32 by default; bf16 is faster but less exact |
 
 Every model is checked against its Hugging Face reference with golden tests
@@ -60,7 +61,7 @@ Every model is checked against its Hugging Face reference with golden tests
 | CPU | all models |
 | Metal (Apple Silicon) | all models; fused attention for the vision tower |
 | CUDA (NVIDIA) | `--features cuda`; Qwen3, EmbeddingGemma 2 text and KURE-Sparse-nano verified on a Blackwell GPU (sm_120). Needs CUDA ≥ 12.9 for Blackwell |
-| Apple Neural Engine | `--device ane`, text with a Core ML package: Qwen3-Embedding-0.6B and KURE-Sparse-nano (the default on Apple silicon), EmbeddingGemma 2 (opt-in) |
+| Apple Neural Engine | `--device ane`, models with a Core ML package: Qwen3-Embedding-0.6B and KURE-Sparse-nano (text, the default on Apple silicon), EmbeddingGemma 2 (text, and with `--multimodal` text and images; opt-in) |
 
 `docs/DEVICES.md` has the exact build commands, environment variables, measured
 throughput and the known problems per machine.
@@ -75,7 +76,7 @@ stays opt-in (this project keeps it out of fp16 unless asked):
 
 | Model | Package | Functions |
 |---|---|---|
-| `google/embeddinggemma-2` | [ANEEmbed](https://github.com/junmo-kim/ANEEmbed)'s [`junmo-k/embeddinggemma-2-ane`](https://huggingface.co/junmo-k/embeddinggemma-2-ane) | 64 to 8192 rows, bidirectional (sliding window above 1280), mean pooling |
+| `google/embeddinggemma-2` | [ANERun](https://github.com/junmo-kim/ANERun)'s [`junmo-k/embeddinggemma-2-ane`](https://huggingface.co/junmo-k/embeddinggemma-2-ane) | text: 64 to 8192 rows, bidirectional (sliding window above 1280), mean pooling; images: `vision_70`, `vision_140`, `vision_280` (70 / 140 / 280 soft tokens from 630 / 1260 / 2520 patches) |
 | `Qwen/Qwen3-Embedding-0.6B` | [`NomaDamas/qwen3-embedding-0.6b-ane`](https://huggingface.co/NomaDamas/qwen3-embedding-0.6b-ane), built by `scripts/ane/build_qwen3.py` | 64 to 2048 rows, causal, last-token pooling |
 | `nlpai-lab/KURE-Sparse-nano` | [`NomaDamas/kure-sparse-nano-ane`](https://huggingface.co/NomaDamas/kure-sparse-nano-ane), built by `scripts/ane/build_modernbert_splade.py` | 64 to 2048 rows, global and 128-token sliding-window attention, SPLADE max pooling (per-block maxima on the ANE, the rest on the host) |
 
@@ -122,6 +123,132 @@ The ANE vectors are within cosine 0.9988 of the fp32 Sentence-Transformers
 reference (the fp32 PyTorch port of the same graph: 1.000000). Query latency is
 1.5x better than Metal, bulk throughput equal, memory 4x smaller.
 
+### Images, video and audio on the Neural Engine
+
+`inl serve --multimodal --device ane` serves EmbeddingGemma 2 text, **images and
+video** from the same Core ML package: its vision functions turn an image into
+soft tokens, the host puts them where the `<|image|>` placeholders are, and the
+packed text functions pool the sequence into the same 768-d vector the Metal
+engine returns. It is opt-in, like the text model. A video is its frames
+(1 per second, at most 32, 140 soft tokens each, as the reference samples them)
+through the same vision functions, so it costs no extra weights; it needs
+`ffmpeg` and `ffprobe` on `PATH` (or `INL_FFMPEG`). Audio runs from a package of
+its own (below), pinned like the other one and fetched (587 MB) when the first clip
+comes, so an engine that never sees audio never downloads it; `--modalities text,image,video`
+leaves the audio tower out and a request with audio is then refused with 422.
+
+The package ships three vision functions, for 70, 140 and 280 soft tokens per
+image (630, 1260 and 2520 patches); the default is 280, the reference budget
+(`AneMultimodalOptions::max_soft_tokens` in Rust). The image half (about
+290 MB) is fetched, hashed and compiled only when `image` is served, so a
+text-only caller downloads nothing new. Each vision function is loaded by the
+first image that needs it and runs the package's self-test before it serves:
+a procedural image goes through the function and the projection of its tokens
+must match the Hugging Face fp32 reference (cosine at least 0.999, relative
+error at most 0.05).
+
+Against the fp32 Hugging Face references checked in for `inl-vision`
+(`crates/inl-vision/tests/fixtures/embeddinggemma2`), the Neural Engine
+vectors have cosine 0.99999 for images, 0.99998 for a text with an image in it
+and 0.99998 for the text query; against the Metal f32 engine they agree to
+0.99999, and the query ranks the two images the same way. Measured on an M4
+Max (macOS 26) over `inl serve` `/v1/embeddings`, warm, the text and image
+towers loaded on each device:
+
+| | Neural Engine | Metal f32 |
+|---|---:|---:|
+| one short query | 3.9 ms | 11.5 ms |
+| one image (280 tokens) | 476 ms | 181 ms |
+| 8 images in one request | 3.8 s | 1.4 s |
+| process footprint after load / after the requests | 80 / 373 MB | 3.1 / 2.7 GB |
+| Core ML working memory the process owns (`footprint -w`) | 1.4 GB | none |
+
+Short queries are about 3x faster on the Neural Engine, but its images are
+about 2.6x slower than the M4 Max GPU, so a bulk image index is faster on
+Metal. What the Neural Engine buys is memory and a free GPU: the process
+itself holds a few hundred MB, and the working memory Core ML keeps for the
+functions is, by the package authors' measurements, wired only while they run
+(and about 60 s after) and purgeable under memory pressure (not measured here),
+where Metal keeps its 3 GB of weights resident. With
+`--modalities text` the footprint is 76 / 166 MB (265 MB of working memory)
+against 1.7 / 1.4 GB on Metal. A 3-frame video (3 x 140 soft tokens, ffmpeg
+decode included) takes 559 ms warm on the Neural Engine against 335 ms on
+Metal. One machine, one OS build: the Neural Engine
+varies by chip, and the package's own self-test is the guard that a different
+macOS build has not miscompiled a function.
+
+Video vectors agree with the Metal engine on the same decoded frames to 0.99997
+or better for every case of the checked-in video golden (default settings, 2 fps
+with 70 tokens per frame, text around the video, and a 32-frame clip), and with
+a Hugging Face fp32 run on the same frames to 0.99998. The checked-in video
+golden itself is not reproducible on every machine: on one with ffmpeg 9.1 the
+Metal engine and Hugging Face fp32 both score 0.9958 against it, because the
+frames decode to different pixels, and `inl-vision`'s own video test fails there
+for the same reason. The Neural Engine tests therefore hold it to the Metal
+engine on identical frames always, and to the golden only where Metal itself
+reproduces it.
+
+The first call of each function compiles it for the Neural Engine, which takes
+minutes for the long text functions a clip of more than about 20 frames needs.
+That is not a hang, so the first call of a function not yet loaded gets 15
+minutes more than the usual deadline; a call past its deadline cannot be
+cancelled and fails every later call of the process.
+
+#### Audio
+
+The audio tower is 305 M parameters, so it is a package of its own rather than a
+part of the text and image one: `scripts/ane/build_embeddinggemma2_audio.py` converts
+it from the checkpoint (about 2.5 minutes on an M4 Max; `scripts/ane/requirements.txt`
+plus `torch`, `coremltools`) into four fp16 functions for 5, 10, 20 and 30 s clips
+(125, 250, 500 and 750 soft tokens), sharing one copy of the weights (587 MB). Pass its
+directory as `--audio-package`, or leave it out: EmbeddingGemma 2 has a pinned package,
+[NomaDamas/embeddinggemma-2-audio-ane](https://huggingface.co/NomaDamas/embeddinggemma-2-audio-ane)
+(`KNOWN_AUDIO_PACKAGES` holds its commit and manifest sha256), fetched by the first clip. The
+first clip hashes it, compiles it for this Mac and
+checks each function on first use against Hugging Face fp32 tokens (digest cosine at
+least 0.999, relative error at most 0.05; the build measured 0.99984 and 0.018 at worst).
+
+The host decodes with `ffmpeg` (any container, 16 kHz mono, at most 30 s; a longer clip
+is cut, not split) and computes the log-mel frames with the code of the Metal engine;
+the function only runs the tower. Against the Hugging Face fp32 golden the reference
+clip scores 0.99985 and, with text around it, 0.99995; an mp3 of it agrees with the Metal
+engine on the same samples to 0.99999. The fp16 graph is less exact on tones than on
+broadband sound: against fp32 a 30 s clip of noise scores 0.99997 (0.99992 at worst over ten
+seeds), the reference clip looped 0.99996, a 440 Hz sine 0.99975 and a 200 to 4000 Hz chirp 0.99943, because the
+frames of a tone are alike and the mean pooling has no variety to average the rounding
+over. Warm, over `inl serve` with the text and audio towers, ffmpeg decode included:
+
+| | Neural Engine | Metal f32 |
+|---|---:|---:|
+| 3.3 s clip | 160 ms | 112 ms |
+| 30 s clip | 391 ms | 412 ms |
+| process footprint idle / after | 80 / 437 MB | 2.5 / 2.9 GB |
+
+#### Measured on real files
+
+Real data over `inl serve --multimodal` on an M4 Max, ANE against Metal f32, run alternately
+twice (the table is the second round, with the compile caches warm; the machine was busy, load
+average 11 to 20): MIRACL ko passages (192 for indexing, 48 sentence-long queries) and
+HippoCamp's personal files (24 images, 16 mp3, 8 mp4, whatever length they have). Query is one
+item per request, p50; index is batches (text 32, images 8, audio 4) or one video at a time, in items
+per second.
+
+| | query ANE | query Metal | index ANE | index Metal | faster |
+|---|---:|---:|---:|---:|---|
+| text | 6 ms | 16 ms | 103 /s | 38 to 49 /s | ANE |
+| audio (30 s cap) | 437 ms | 514 ms | 2.55 /s | 1.76 /s | ANE |
+| image | 515 ms | 235 to 265 ms | 1.77 /s | 3.48 /s | Metal |
+| video | 5.8 s | 3.6 s | 0.21 /s | 0.33 /s | Metal |
+
+Process footprint (`footprint`) is about 0.6 GB on the Neural Engine against 5.65 GB on Metal. The
+Neural Engine process shows a larger resident set (1.5 to 2.3 GB) because the model files are
+mapped. Startup: the ANE server is up in 0.5 s and each tower's first call takes 2 to 3 s (video
+8 s); the very first video on a Mac compiles its functions for the Neural Engine, which took 117 s
+once. The same files on both engines agree to cosine >= 0.99997 (text), 0.99987 (image), 0.99962
+(audio) and 0.99996 (video), and every item's nearest neighbour is the same. The Neural Engine is
+therefore not faster across the board: text and audio are faster on it, images and video on Metal.
+A request over `--max-request-bytes` (32 MB by default, after base64) is refused with 413.
+
 ## The daemon
 
 ```sh
@@ -133,6 +260,8 @@ inl serve --sparse                # KURE-Sparse-nano, the sparse default (on the
 inl serve --multimodal            # EmbeddingGemma 2: text + image + video + audio
 inl serve --model perplexity-ai/pplx-embed-v2-late-0.6b   # late interaction: one vector per token
 inl serve --multimodal --modalities text,audio   # load only the towers listed
+inl serve --multimodal --device ane              # EmbeddingGemma 2 text + images + video + audio on the Neural Engine
+inl serve --multimodal --device ane --audio-package <dir>   # ... audio from a package you built with scripts/ane/build_embeddinggemma2_audio.py
 inl serve --model <repo-or-dir> --device cuda --dtype bf16
 inl serve --model google/embeddinggemma-2 --device ane   # opt in: EmbeddingGemma 2 on the Apple Neural Engine
 
@@ -215,9 +344,23 @@ processor joins them). Video is decoded with `ffmpeg` + `ffprobe` (on `PATH`, or
 (`video_fps`), at most 32 frames per video (longer clips are resampled
 uniformly), fewer if the frames would not fit the 8192-token context. Audio (WAV, MP3, FLAC, ... anything
 `ffmpeg` reads) is resampled to 16 kHz mono and cut at 30 s (750 soft tokens,
-one per 40 ms). Image token budget (70 / 140 / 280 / 560 / 1120) trades speed
+one per 40 ms; everything after the first 30 s is dropped). Image token budget (70 / 140 / 280 / 560 / 1120) trades speed
 for detail. `--modalities` skips loading the vision tower
 (no `image`, no `video`) or the audio tower (no `audio`) and their memory.
+
+### Long audio and video: window them in the client
+
+One request is one vector, and the model reads a bounded slice: **audio only the first
+30 s** (the rest is dropped, not an error), and **video at most 32 frames** taken
+uniformly over the *whole* file, so a 1 h video is one frame per ~2 min and a 10 min one
+about one per 19 s. Neither is a search index of a long recording. The `inl` API does
+not window for you (it returns one vector per input); cut the file into time windows,
+embed each window as its own input, and keep `(file, start, end)` next to each vector so
+a hit can be opened at the right second. The shape that works with these limits is
+windows of at most 30 s (audio: one `audio` input per window; video: one `video` input
+per window, 1 frame per second, so at most 30 frames) with a few seconds of overlap, so
+a sentence or an event on a boundary is whole in one window. MinSync does this when it
+indexes audio and video files.
 
 The vision tower keeps position lookup, padding masks and pooled hidden states
 on the device. Axial RoPE uses fused rotary kernels; its frequency table is
@@ -263,7 +406,7 @@ after a timeout every later call in that process fails fast: restart the process
 ```
 crates/inl-core     device/dtype selection, Hugging Face hub client, attention, deadlines, engine traits
 crates/inl-text     Qwen3-Embedding, EmbeddingGemma 2 text
-crates/inl-ane      dense and sparse text on the Apple Neural Engine (Core ML packages)
+crates/inl-ane      dense and sparse text, and EmbeddingGemma 2 images, on the Apple Neural Engine (Core ML packages)
 crates/inl-sparse   ModernBERT + SPLADE pooling (KURE-Sparse-nano)
 crates/inl-late     Qwen3.5 text tower + multi-vector heads (pplx-embed-v2-late)
 crates/inl-vision   EmbeddingGemma 2 vision + audio towers, image/video/audio preprocessing, multimodal merge

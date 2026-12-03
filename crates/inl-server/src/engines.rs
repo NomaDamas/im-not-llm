@@ -32,6 +32,8 @@ pub struct EngineArgs {
     /// Multimodal towers to load (`text`, `image`, `video`, `audio`); `None`
     /// loads every tower the checkpoint has.
     pub modalities: Option<Vec<String>>,
+    /// The directory of a Neural Engine audio package (`--device ane` only).
+    pub audio_package: Option<String>,
 }
 
 impl EngineArgs {
@@ -125,6 +127,11 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     if effective_device(kind, args).as_deref() == Some(ANE_DEVICE) {
         return build_ane(kind, model, args);
     }
+    if args.audio_package.is_some() {
+        return Err(InlError::Config(format!(
+            "an audio package runs on the Neural Engine: use --device {ANE_DEVICE} (the other devices serve audio from the checkpoint)"
+        )));
+    }
     match kind {
         EngineKind::Dense => {
             let options = inl_text::TextOptions {
@@ -138,6 +145,24 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
             Ok(Engine::dense(Arc::new(embedder)))
         }
         EngineKind::Sparse => {
+            #[cfg(feature = "ort")]
+            if let Some(options) = ort_sparse_options(model.clone(), args)? {
+                let encoder = inl_ort::OrtSparseEncoder::new(options)?;
+                return Ok(Engine::sparse(Arc::new(encoder)));
+            }
+            #[cfg(not(feature = "ort"))]
+            if matches!(
+                args.device
+                    .as_deref()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some(ORT_DEVICE) | Some(DIRECTML_DEVICE) | Some("dml")
+            ) {
+                return Err(InlError::Config(format!(
+                    "--device {} requires building inl-server with the `ort` feature",
+                    args.device.as_deref().unwrap_or(ORT_DEVICE)
+                )));
+            }
             let options = inl_sparse::SparseOptions {
                 id: model,
                 device: args.device.clone(),
@@ -181,6 +206,35 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
 /// The `--device` that selects the Apple Neural Engine.
 pub const ANE_DEVICE: &str = "ane";
 
+/// The `--device` values that select the ONNX Runtime sparse encoder.
+pub const ORT_DEVICE: &str = "ort";
+pub const DIRECTML_DEVICE: &str = "directml";
+
+#[cfg(feature = "ort")]
+fn ort_sparse_options(
+    model: String,
+    args: &EngineArgs,
+) -> Result<Option<inl_ort::OrtSparseOptions>> {
+    let device = match args
+        .device
+        .as_deref()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(ORT_DEVICE) => inl_ort::OrtDevice::Cpu,
+        Some(DIRECTML_DEVICE) | Some("dml") => inl_ort::OrtDevice::DirectMl,
+        _ => return Ok(None),
+    };
+    let precision = inl_ort::OrtPrecision::parse(args.dtype.as_deref())?;
+    Ok(Some(inl_ort::OrtSparseOptions {
+        id: model,
+        device,
+        precision,
+        cache_dir: args.cache_dir.clone(),
+        ..inl_ort::OrtSparseOptions::default()
+    }))
+}
+
 /// The Neural Engine serves `model` as `kind` here without being asked: an
 /// Apple silicon Mac, no device named (or `auto`), no dtype other than f16
 /// asked for, and a pinned package marked default for this model
@@ -216,9 +270,12 @@ pub fn effective_device(kind: EngineKind, args: &EngineArgs) -> Option<String> {
 }
 
 fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engine> {
-    if !matches!(kind, EngineKind::Dense | EngineKind::Sparse) {
+    if !matches!(
+        kind,
+        EngineKind::Dense | EngineKind::Sparse | EngineKind::Multimodal
+    ) {
         return Err(InlError::Config(format!(
-            "--device {ANE_DEVICE} serves dense and sparse text embeddings only, not {}",
+            "--device {ANE_DEVICE} serves dense, sparse and multimodal (text and image) embeddings only, not {}",
             kind.as_str()
         )));
     }
@@ -229,6 +286,24 @@ fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engin
     }
     #[cfg(target_os = "macos")]
     {
+        if kind == EngineKind::Multimodal {
+            // The package has a text and an image tower; `AneMultimodalOptions`
+            // refuses `video` and `audio` by name.
+            let options = inl_ane::AneMultimodalOptions {
+                id: model,
+                cache_dir: args.cache_dir.clone(),
+                modalities: args
+                    .modalities
+                    .as_deref()
+                    .map(inl_core::Modality::parse_list)
+                    .transpose()?,
+                audio_package: args.audio_package.clone(),
+                ..inl_ane::AneMultimodalOptions::default()
+            };
+            return Ok(Engine::multimodal(Arc::new(
+                inl_ane::AneMultimodalEmbedder::new(options)?,
+            )));
+        }
         let options = inl_ane::AneOptions {
             id: model,
             cache_dir: args.cache_dir.clone(),
@@ -336,17 +411,95 @@ mod tests {
     }
 
     #[test]
-    fn the_neural_engine_runs_its_fp16_text_graphs_and_nothing_else() {
-        for kind in [EngineKind::Dense, EngineKind::Sparse] {
+    fn the_neural_engine_runs_its_fp16_graphs_and_nothing_else() {
+        for kind in [
+            EngineKind::Dense,
+            EngineKind::Sparse,
+            EngineKind::Multimodal,
+        ] {
             let error = ane(kind, Some("f32")).err().unwrap();
             assert!(error.to_string().contains("f16"), "{kind:?}: {error}");
         }
-        for kind in [EngineKind::Multimodal, EngineKind::Late] {
-            let error = ane(kind, None).err().unwrap();
-            assert!(
-                error.to_string().contains("dense and sparse"),
-                "{kind:?}: {error}"
-            );
+        let error = ane(EngineKind::Late, None).err().unwrap();
+        assert!(
+            error.to_string().contains("dense, sparse and multimodal"),
+            "{error}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_serves_multimodal_text_and_images() {
+        let engine = ane(EngineKind::Multimodal, None).unwrap();
+        assert_eq!(engine.kind(), EngineKind::Multimodal);
+        // Naming the towers is fine as long as each is one the package has.
+        let towers = |names: &[&str]| {
+            build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: Some("ane".into()),
+                    modalities: Some(names.iter().map(|n| n.to_string()).collect()),
+                    ..EngineArgs::default()
+                },
+            )
+        };
+        assert!(towers(&["text", "image"]).is_ok());
+        assert!(towers(&["text", "image", "video"]).is_ok());
+        assert!(towers(&["text", "video"]).is_ok());
+        assert!(towers(&["text"]).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_serves_audio_by_default_from_the_pinned_package() {
+        // Building reads nothing: the pinned package is fetched when the first clip comes.
+        for modalities in [None, Some(vec!["text".to_string(), "audio".to_string()])] {
+            let engine = build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: Some("ane".into()),
+                    modalities,
+                    ..EngineArgs::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(engine.kind(), EngineKind::Multimodal);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_neural_engine_serves_audio_from_an_audio_package_directory() {
+        // Building reads nothing: the package is opened by the first request.
+        let engine = build(
+            EngineKind::Multimodal,
+            &EngineArgs {
+                device: Some("ane".into()),
+                audio_package: Some("/a/package/directory".into()),
+                modalities: Some(vec!["text".into(), "audio".into()]),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(engine.kind(), EngineKind::Multimodal);
+    }
+
+    #[test]
+    fn an_audio_package_is_for_the_neural_engine_only() {
+        for device in [None, Some("metal"), Some("cpu")] {
+            let error = build(
+                EngineKind::Multimodal,
+                &EngineArgs {
+                    device: device.map(str::to_string),
+                    audio_package: Some("/a/package/directory".into()),
+                    ..EngineArgs::default()
+                },
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(error.contains("audio package"), "{device:?}: {error}");
+            assert!(error.contains("--device ane"), "{device:?}: {error}");
         }
     }
 
@@ -406,5 +559,87 @@ mod tests {
             device(EngineKind::Sparse, Some(DEFAULT_DENSE_MODEL), None, None),
             None
         );
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn ort_and_directml_route_sparse_engine_options() {
+        let ort_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("ort".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("ort should route to OrtSparseOptions");
+        assert_eq!(ort_opts.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(ort_opts.precision, inl_ort::OrtPrecision::Auto);
+
+        let dml_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("DirectML".into()),
+                dtype: Some("f16".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("directml should route to OrtSparseOptions");
+        assert_eq!(dml_opts.device, inl_ort::OrtDevice::DirectMl);
+        assert_eq!(dml_opts.precision, inl_ort::OrtPrecision::Fp16);
+
+        let int8_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("ort".into()),
+                dtype: Some("int8".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("ort int8 should route to OrtSparseOptions");
+        assert_eq!(int8_opts.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(int8_opts.precision, inl_ort::OrtPrecision::Int8);
+
+        assert!(ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("directml".into()),
+                dtype: Some("bf16".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .is_err());
+
+        assert!(ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("cpu".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn build_sparse_with_ort_and_directml_constructs_sparse_engine() {
+        for dev in ["ort", "directml"] {
+            assert_eq!(
+                device(EngineKind::Sparse, None, Some(dev), None).as_deref(),
+                Some(dev)
+            );
+            let engine = build(
+                EngineKind::Sparse,
+                &EngineArgs {
+                    device: Some(dev.into()),
+                    ..EngineArgs::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(engine.kind(), EngineKind::Sparse);
+        }
     }
 }

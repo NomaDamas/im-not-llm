@@ -15,7 +15,8 @@
 
 use crate::coreml::{self, Function};
 use crate::layout::{self, Call, Family, Segment, SPLADE_BLOCK};
-use crate::package::{self, FunctionSpec, Package};
+use crate::multimodal::{check_audio_tokens, AudioSlot, VisionRuntime};
+use crate::package::{self, FunctionSpec, Package, Part};
 use crate::table::TokenTable;
 use async_trait::async_trait;
 use inl_core::deadline::BatchDeadline;
@@ -64,7 +65,7 @@ impl Default for AneOptions {
 
 /// A Neural Engine call that never returns strands its thread; every
 /// embedder in the process then fails fast.
-static ANE_DEADLINE: BatchDeadline = BatchDeadline::new();
+pub(crate) static ANE_DEADLINE: BatchDeadline = BatchDeadline::new();
 
 /// A dense text embedder over a Neural Engine package.
 pub struct AneEmbedder {
@@ -74,7 +75,7 @@ pub struct AneEmbedder {
 impl AneEmbedder {
     pub fn new(options: AneOptions) -> Result<Self> {
         Ok(Self {
-            ane: Ane::new(options, false)?,
+            ane: Ane::new(options, false, false, None)?,
         })
     }
 }
@@ -88,47 +89,55 @@ pub struct AneSparseEncoder {
 impl AneSparseEncoder {
     pub fn new(options: AneOptions) -> Result<Self> {
         Ok(Self {
-            ane: Ane::new(options, true)?,
+            ane: Ane::new(options, true, false, None)?,
         })
     }
 }
 
-/// What both engines share: one package, loaded once, its calls serialized.
-struct Ane {
-    options: AneOptions,
+/// What the engines share: one package, loaded once, its calls serialized.
+pub(crate) struct Ane {
+    pub(crate) options: AneOptions,
     /// The engine serves a sparse package (else a dense one).
     sparse: bool,
-    slot: LoadSlot<Arc<Loaded>>,
+    /// The engine serves images: the package's vision half is loaded too.
+    with_vision: bool,
+    /// The directory of the audio package, when the engine serves audio.
+    audio_package: Option<String>,
+    pub(crate) slot: LoadSlot<Arc<Loaded>>,
     /// Serializes requests ahead of the per-call deadline.
-    gate: tokio::sync::Mutex<()>,
+    pub(crate) gate: tokio::sync::Mutex<()>,
 }
 
-struct Loaded {
-    family: Family,
-    tokenizer: Tokenizer,
+pub(crate) struct Loaded {
+    pub(crate) family: Family,
+    pub(crate) tokenizer: Tokenizer,
     /// Tokens the tokenizer adds around a text (bos/eos).
     specials: usize,
-    max_length: usize,
-    lengths: Vec<usize>,
+    pub(crate) max_length: usize,
+    pub(crate) lengths: Vec<usize>,
     /// Width of a text's vector: the dense dimension, or the sparse term
     /// space.
-    dimension: usize,
-    table: TokenTable,
+    pub(crate) dimension: usize,
+    pub(crate) table: TokenTable,
     head: Head,
+    /// The image half, when the engine serves images.
+    pub(crate) vision: Option<VisionRuntime>,
+    /// The audio half, when the engine serves audio; its package opens on the first clip.
+    pub(crate) audio: AudioSlot,
     /// Functions loaded so far, by length. A function is created on the first
     /// call that needs it: loading all of them (eight for SPLADE) costs about
     /// 2 s of a cold start, and a query only ever touches the smallest.
     functions: Mutex<BTreeMap<usize, Function>>,
     /// What loading and checking any one function needs.
-    source: FunctionSource,
+    pub(crate) source: FunctionSource,
 }
 
 /// Everything needed to load one function after `Loaded::load` returned.
-struct FunctionSource {
+pub(crate) struct FunctionSource {
     mlmodelc: PathBuf,
     specs: BTreeMap<usize, FunctionSpec>,
     /// The package's self-test, kept to check each function as it loads.
-    selftest: SelfTestData,
+    pub(crate) selftest: SelfTestData,
 }
 
 /// How a call's output becomes one vector per text.
@@ -214,7 +223,12 @@ impl Splade {
 }
 
 impl Ane {
-    fn new(options: AneOptions, sparse: bool) -> Result<Self> {
+    pub(crate) fn new(
+        options: AneOptions,
+        sparse: bool,
+        with_vision: bool,
+        audio_package: Option<String>,
+    ) -> Result<Self> {
         if options.id.is_empty() {
             return Err(InlError::Config(
                 "ANE engine id is missing a model name".into(),
@@ -226,26 +240,30 @@ impl Ane {
         Ok(Self {
             options,
             sparse,
+            with_vision,
+            audio_package,
             slot: LoadSlot::new(),
             gate: tokio::sync::Mutex::new(()),
         })
     }
 
-    async fn loaded(&self) -> Result<Arc<Loaded>> {
+    pub(crate) async fn loaded(&self) -> Result<Arc<Loaded>> {
         self.slot
             .get_or_load(|| async {
                 let options = self.options.clone();
-                let sparse = self.sparse;
-                tokio::task::spawn_blocking(move || Loaded::load(&options, sparse).map(Arc::new))
-                    .await
-                    .map_err(|error| {
-                        InlError::Inference(format!("ANE load join failed: {error}"))
-                    })?
+                let (sparse, with_vision) = (self.sparse, self.with_vision);
+                let audio_package = self.audio_package.clone();
+                tokio::task::spawn_blocking(move || {
+                    Loaded::load(&options, sparse, with_vision, audio_package.as_deref())
+                        .map(Arc::new)
+                })
+                .await
+                .map_err(|error| InlError::Inference(format!("ANE load join failed: {error}")))?
             })
             .await
     }
 
-    fn budget(&self) -> Duration {
+    pub(crate) fn budget(&self) -> Duration {
         Duration::from_secs(self.options.timeout_seconds)
     }
 
@@ -315,14 +333,19 @@ impl Ane {
 }
 
 impl Loaded {
-    fn load(options: &AneOptions, sparse: bool) -> Result<Self> {
+    fn load(
+        options: &AneOptions,
+        sparse: bool,
+        with_vision: bool,
+        audio_package: Option<&str>,
+    ) -> Result<Self> {
         if !cfg!(target_arch = "aarch64") {
             return Err(InlError::Config(
                 "the Apple Neural Engine needs an Apple silicon Mac".into(),
             ));
         }
         let cache = model_cache_dir(options.cache_dir.as_deref());
-        let package = package::resolve(&options.id, cache.clone())?;
+        let package = package::resolve(&options.id, cache.clone(), with_vision)?;
         let family = package.family;
         if family.is_sparse() != sparse {
             let (is, wanted) = if sparse {
@@ -386,6 +409,15 @@ impl Loaded {
         } else {
             Head::Dense
         };
+        let vision = if with_vision {
+            Some(VisionRuntime::load(&package, &cache, &tokenizer)?)
+        } else {
+            None
+        };
+        if audio_package.is_some() {
+            check_audio_tokens(&tokenizer)?;
+        }
+        let audio = AudioSlot::new(audio_package.map(String::from), cache.clone());
         let loaded = Self {
             family,
             tokenizer,
@@ -395,6 +427,8 @@ impl Loaded {
             dimension: package.manifest.embedding.dim,
             table,
             head,
+            vision,
+            audio,
             functions: Mutex::new(BTreeMap::new()),
             source: FunctionSource {
                 mlmodelc,
@@ -463,6 +497,39 @@ impl Loaded {
                 &mut embeds[segment.offset * hidden..(segment.offset + segment.len) * hidden];
             self.table.gather(&ids[segment.item], rows)?;
         }
+        self.fill_inputs(function, call, ids);
+        let mut out = Vec::new();
+        function.predict(&mut out)?;
+        Ok(out)
+    }
+
+    /// Run `call` with its `inputs_embeds` rows already built: `rows[item]` is
+    /// item's `[len, hidden]` fp16 rows (a text's token rows, or a mix of token
+    /// rows and an image's soft tokens). Dense packages only.
+    pub(crate) fn run_rows(&self, call: &Call, rows: &[Vec<half::f16>]) -> Result<Vec<f32>> {
+        self.ensure_function(call.length)?;
+        let mut functions = self.functions.lock();
+        let function = functions
+            .get_mut(&call.length)
+            .expect("the function is loaded");
+        let hidden = self.table.hidden();
+        let embeds = function.input("inputs_embeds");
+        embeds.fill(half::f16::ZERO);
+        for segment in &call.segments {
+            let source = &rows[segment.item];
+            debug_assert_eq!(source.len(), segment.len * hidden);
+            embeds[segment.offset * hidden..segment.offset * hidden + source.len()]
+                .copy_from_slice(source);
+        }
+        self.fill_inputs(function, call, &[]);
+        let mut out = Vec::new();
+        function.predict(&mut out)?;
+        Ok(out)
+    }
+
+    /// Every input of `call`'s function except `inputs_embeds`: masks, pooling
+    /// and (SPLADE) the keep mask.
+    fn fill_inputs(&self, function: &mut Function, call: &Call, ids: &[Vec<u32>]) {
         for &name in &self.family.input_names(call.length)[1..] {
             match (&self.head, name) {
                 (Head::Splade(splade), "keep") => {
@@ -477,9 +544,12 @@ impl Loaded {
                 ),
             }
         }
-        let mut out = Vec::new();
-        function.predict(&mut out)?;
-        Ok(out)
+    }
+
+    /// Whether text function `length` is already loaded (a first call also pays
+    /// for compiling it for the Neural Engine).
+    pub(crate) fn text_function_loaded(&self, length: usize) -> bool {
+        self.functions.lock().contains_key(&length)
     }
 
     /// Load function `length` if no call has used it yet, then check it against
@@ -607,9 +677,9 @@ impl Loaded {
 
 /// The package's self-test, read once at load; each function is checked against
 /// it when it first loads.
-struct SelfTestData {
-    spec: SelfTest,
-    blob: Vec<u8>,
+pub(crate) struct SelfTestData {
+    pub(crate) spec: SelfTest,
+    pub(crate) blob: Vec<u8>,
 }
 
 impl SelfTestData {
@@ -624,26 +694,57 @@ impl SelfTestData {
 /// The compiled model of `package`, compiling it on first use. The package
 /// files are hashed once per manifest; later loads check their sizes.
 fn compiled_model(package: &Package, cache: &Path) -> Result<PathBuf> {
+    compiled_part(package, Part::Text, cache)
+}
+
+/// The compiled model of one half of `package`, compiling it on first use. Each
+/// half keeps its own verification stamp and is compiled without touching the
+/// other: adding the vision half to a cache that has only the text half does
+/// not recompile the text, and a text-only caller never reads the vision files.
+/// (The text half keeps the stamp name `verified` it has always had.)
+pub(crate) fn compiled_part(package: &Package, part: Part, cache: &Path) -> Result<PathBuf> {
     let dir = package::compiled_dir(package, cache);
-    let name = package.family.package_name();
+    let (name, spec, stamp_name) = match part {
+        Part::Text => (
+            package.family.package_name().to_string(),
+            package.text().mlpackage.clone(),
+            "verified",
+        ),
+        Part::Vision => {
+            let spec = package.vision_package()?;
+            (
+                package.vision()?.package.clone(),
+                spec.mlpackage.clone(),
+                "verified-vision",
+            )
+        }
+    };
     let mlmodelc = dir.join(format!("{name}.mlmodelc"));
-    let stamp = dir.join("verified");
+    let stamp = dir.join(stamp_name);
     let fresh = mlmodelc.is_dir()
         && std::fs::read_to_string(&stamp).is_ok_and(|sha| sha == package.manifest_sha256);
-    package::verify(package, fresh)?;
+    package::verify(package, part, fresh)?;
     if fresh {
         return Ok(mlmodelc);
     }
     tracing::info!(
         package = %package.manifest.name,
+        part = ?part,
         into = %dir.display(),
         "compiling the Core ML package for this Mac (first use; the Neural Engine compile of each function follows)"
     );
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir)?;
+    std::fs::create_dir_all(&dir)?;
+    for stale in [
+        dir.join(format!("{name}.mlpackage")),
+        dir.join(format!("{name}.mlmodelc.partial")),
+        mlmodelc.clone(),
+    ] {
+        if stale.exists() {
+            std::fs::remove_dir_all(&stale)?;
+        }
     }
     let mlpackage = dir.join(format!("{name}.mlpackage"));
-    package::materialize(&package.path(&package.text().mlpackage), &mlpackage)?;
+    package::materialize(&package.path(&spec), &mlpackage)?;
     let compiled = coreml::compile(&mlpackage)?;
     let partial = dir.join(format!("{name}.mlmodelc.partial"));
     package::copy_dir(&compiled, &partial)?;
@@ -666,36 +767,44 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[derive(Deserialize)]
-struct SelfTest {
+pub(crate) struct SelfTest {
     bin: String,
-    tolerance: BTreeMap<String, Tolerance>,
+    pub(crate) tolerance: BTreeMap<String, Tolerance>,
     doc_ids: Option<Vec<u32>>,
-    tests: Vec<SelfTestCase>,
+    /// The `[512, 8]` projection the vision tests compare image tokens through.
+    pub(crate) digest: Option<BlobRef>,
+    pub(crate) tests: Vec<SelfTestCase>,
 }
 
 #[derive(Deserialize)]
-struct Tolerance {
-    min_cos: f64,
+pub(crate) struct Tolerance {
+    pub(crate) min_cos: f64,
     zero_rows_max_abs: Option<f64>,
+    /// Vision tests: the largest relative error of the projected tokens.
+    pub(crate) max_rel_err: Option<f64>,
 }
 
 #[derive(Deserialize)]
-struct SelfTestCase {
-    function: String,
-    kind: String,
+pub(crate) struct SelfTestCase {
+    pub(crate) function: String,
+    pub(crate) kind: String,
     sequences: Option<Vec<Vec<u32>>>,
     doc_rows: Option<usize>,
-    expected: BlobRef,
+    /// Vision tests: the procedural image's patch grid (columns, rows).
+    pub(crate) grid: Option<[usize; 2]>,
+    /// Vision tests: soft tokens the image produces.
+    pub(crate) valid_tokens: Option<usize>,
+    pub(crate) expected: BlobRef,
 }
 
 #[derive(Deserialize)]
-struct BlobRef {
+pub(crate) struct BlobRef {
     offset: usize,
-    shape: Vec<usize>,
+    pub(crate) shape: Vec<usize>,
 }
 
 impl BlobRef {
-    fn read(&self, blob: &[u8]) -> Result<Vec<f32>> {
+    pub(crate) fn read(&self, blob: &[u8]) -> Result<Vec<f32>> {
         let count: usize = self.shape.iter().product();
         let bytes = blob
             .get(self.offset..self.offset + count * 4)
