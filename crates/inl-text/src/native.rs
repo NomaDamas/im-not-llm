@@ -56,6 +56,7 @@ const ATTENTION_BYTES_BUDGET: usize = 1 << 30;
 
 /// Qwen3 uses byte-level BPE, so a text never tokenizes to more tokens than
 /// its UTF-8 byte length. This slack covers template/special tokens.
+#[cfg(test)]
 const SPECIAL_TOKEN_SLACK: usize = 8;
 
 /// The model family behind a native model id, read from its `config.json`.
@@ -562,16 +563,21 @@ impl TextEmbedder {
         let output_dim = loaded.output_dim;
         let model = loaded.model;
         let gate = loaded.gate;
-        let batches = plan_batches(
-            &texts,
-            self.batch_size,
-            self.max_length,
-            per_row_attention_bytes,
-            ATTENTION_BYTES_BUDGET,
-            loaded.max_batch_tokens,
-            backend,
-        );
-        embed_in_batches(
+        let batches = if texts.len() <= 1 {
+            vec![vec![0]]
+        } else {
+            let lengths = self.token_counts_of(&texts).await?;
+            plan_sorted_batches(
+                &lengths,
+                self.batch_size,
+                self.max_length,
+                per_row_attention_bytes,
+                ATTENTION_BYTES_BUDGET,
+                loaded.max_batch_tokens,
+                backend,
+            )
+        };
+        embed_in_sorted_batches(
             self.deadline,
             &gate,
             batch_timeout,
@@ -647,6 +653,7 @@ fn backend_name(backend: AttentionBackend) -> &'static str {
 /// `gate` admits one forward pass at a time. Callers queue on it *before*
 /// the deadline starts, so a pass only times out on its own runtime, not
 /// while another caller (e.g. a concurrent server request) holds the model.
+#[cfg(test)]
 async fn embed_in_batches<F>(
     deadline: &BatchDeadline,
     gate: &tokio::sync::Mutex<()>,
@@ -658,17 +665,44 @@ async fn embed_in_batches<F>(
 where
     F: Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync + 'static,
 {
+    let index_batches = batches.into_iter().map(|r| r.collect()).collect();
+    embed_in_sorted_batches(deadline, gate, batch_timeout, texts, index_batches, embed_batch).await
+}
+
+/// Execute length-sorted micro-batches and scatter their outputs back into
+/// caller input order.
+///
+/// Adapted from `EmbeddingEngine::run_rows` in mlxcel
+/// (`src/embeddings/engine.rs`, Copyright 2025-2026 Lablup Inc., Apache-2.0,
+/// <https://github.com/lablup/mlxcel>; see `THIRD_PARTY_NOTICES.md`).
+async fn embed_in_sorted_batches<F>(
+    deadline: &BatchDeadline,
+    gate: &tokio::sync::Mutex<()>,
+    batch_timeout: Duration,
+    texts: Vec<String>,
+    batches: Vec<Vec<usize>>,
+    embed_batch: F,
+) -> Result<Vec<Vec<f32>>>
+where
+    F: Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync + 'static,
+{
+    let total = texts.len();
     let texts = Arc::new(texts);
     let embed_batch = Arc::new(embed_batch);
-    let mut all = Vec::with_capacity(texts.len());
-    for range in batches {
+    let mut ordered: Vec<Option<Vec<f32>>> = vec![None; total];
+    for indices in batches {
         let batch_texts = Arc::clone(&texts);
         let embed_batch = Arc::clone(&embed_batch);
-        let expected = range.len();
+        let expected = indices.len();
+        let batch_indices = indices.clone();
         let _turn = gate.lock().await;
         let vectors = deadline
             .run("native embedding batch", batch_timeout, move || {
-                embed_batch(&batch_texts[range])
+                let chunk: Vec<String> = batch_indices
+                    .iter()
+                    .map(|&index| batch_texts[index].clone())
+                    .collect();
+                embed_batch(&chunk)
             })
             .await?;
         if vectors.len() != expected {
@@ -677,24 +711,78 @@ where
                 vectors.len(),
             )));
         }
-        all.extend(vectors);
+        for (index, vector) in indices.into_iter().zip(vectors) {
+            ordered[index] = Some(vector);
+        }
     }
-    Ok(all)
+    ordered
+        .into_iter()
+        .map(|slot| {
+            slot.ok_or_else(|| {
+                InlError::Inference("native embedder micro-batch produced no vector".to_string())
+            })
+        })
+        .collect()
+}
+
+/// Sort input indices by exact token length and group consecutive sorted
+/// indices into micro-batches respecting `batch_size`, `budget_bytes`, and
+/// `max_batch_tokens`.
+///
+/// Adapted from `EmbeddingEngine::run_rows` in mlxcel
+/// (`src/embeddings/engine.rs`, Copyright 2025-2026 Lablup Inc., Apache-2.0,
+/// <https://github.com/lablup/mlxcel>; see `THIRD_PARTY_NOTICES.md`).
+fn plan_sorted_batches(
+    lengths: &[usize],
+    batch_size: usize,
+    max_length: usize,
+    per_row_bytes: usize,
+    budget_bytes: usize,
+    max_batch_tokens: usize,
+    backend: AttentionBackend,
+) -> Vec<Vec<usize>> {
+    if lengths.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_length.max(1);
+    let mut order: Vec<usize> = (0..lengths.len()).collect();
+    order.sort_by_key(|&i| lengths[i].clamp(1, cap));
+
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut padded = 0usize;
+    for orig_index in order {
+        let len = lengths[orig_index].clamp(1, cap);
+        let candidate_padded = padded.max(len);
+        let candidate_len = current.len() + 1;
+        let attention_bytes = candidate_len
+            .saturating_mul(per_row_bytes)
+            .saturating_mul(candidate_padded)
+            .saturating_mul(backend.score_rows(candidate_padded));
+        let padded_tokens = candidate_len.saturating_mul(candidate_padded);
+        if !current.is_empty()
+            && (candidate_len > batch_size
+                || attention_bytes > budget_bytes
+                || padded_tokens > max_batch_tokens)
+        {
+            batches.push(current);
+            current = vec![orig_index];
+            padded = len;
+        } else {
+            current.push(orig_index);
+            padded = candidate_padded;
+        }
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
 }
 
 /// Split `texts` into consecutive batches of at most `batch_size` inputs whose
 /// attention scratch stays within `budget_bytes` and whose padded token count
 /// stays within `max_batch_tokens`.
-///
-/// Inputs are left-padded to the longest member, so a batch costs `len * padded`
-/// tokens, where `padded` is bounded by the byte length of the longest text
-/// (capped at `max_length`), and
-/// `len * per_row_bytes * padded * backend.score_rows(padded)` bytes of
-/// attention scores, where `per_row_bytes` is `heads * dtype_size`. The
-/// eager backend keeps `padded` score rows alive, the tiled one a fixed tile,
-/// and the fused kernels none, so they differ in how much the budget binds.
-/// A single input always forms a batch on its own even when it alone exceeds
-/// either budget.
+#[cfg(test)]
 fn plan_batches(
     texts: &[String],
     batch_size: usize,
@@ -1291,6 +1379,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(passage[0], explicit_passage[0]);
+    }
+
+    #[test]
+    fn length_sorted_batches_group_similar_lengths_and_reduce_padding() {
+        let lengths = vec![12, 480, 15, 500, 10, 490];
+        let batches = plan_sorted_batches(
+            &lengths,
+            3,
+            DEFAULT_MAX_LENGTH,
+            QWEN3_F32_ROW,
+            ATTENTION_BYTES_BUDGET,
+            DEFAULT_MAX_BATCH_TOKENS,
+            AttentionBackend::MetalSdpa,
+        );
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        assert_eq!(batches[0], vec![4, 0, 2]);
+        assert_eq!(batches[1], vec![1, 5, 3]);
+    }
+
+    #[tokio::test]
+    async fn length_sorted_embed_preserves_caller_order_on_mixed_lengths() {
+        let embedder = TextEmbedder::new(
+            TextOptions::default()
+                .with_id(fixture_dir().to_str().unwrap())
+                .with_device(DeviceSpec::Cpu)
+                .with_batch_size(2),
+        )
+        .unwrap();
+        let long_a: String = (0..25).map(|i| format!("w{i} ")).collect();
+        let long_b: String = (0..22).map(|i| format!("w{i} ")).collect();
+        let inputs = vec![
+            long_a,
+            "w1 w2".to_string(),
+            long_b,
+            "w3".to_string(),
+            "w4 w5 w6".to_string(),
+        ];
+        let batched = embedder.embed(&inputs).await.unwrap();
+        assert_eq!(batched.len(), inputs.len());
+        for (i, text) in inputs.iter().enumerate() {
+            let alone = embedder
+                .embed(std::slice::from_ref(text))
+                .await
+                .unwrap()
+                .remove(0);
+            let dot: f32 = batched[i].iter().zip(&alone).map(|(a, b)| a * b).sum();
+            assert!(dot > 0.99999, "row {i} drifted after sorted batching: {dot}");
+        }
     }
 }
 

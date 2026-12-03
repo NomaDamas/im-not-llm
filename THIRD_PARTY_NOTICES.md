@@ -70,6 +70,20 @@ grouped-query attention, packed sequences with a mask input) to Qwen3.
 - Package: `junmo-k/embeddinggemma-2-ane`, Apache License, Version 2.0 (vision
   conversion from `FluidInference/embeddinggemma-2-coreml`, not used here)
 
+## mlxcel: length-sorted micro-batching for text embeddings
+
+`crates/inl-text/src/native.rs` adapts the length-sorted micro-batching and
+index-scattering pattern from `src/embeddings/engine.rs`
+(`EmbeddingEngine::run_rows`) of [mlxcel](https://github.com/lablup/mlxcel).
+
+- Copyright 2025-2026 Lablup Inc.
+- License: Apache License, Version 2.0 (<http://www.apache.org/licenses/LICENSE-2.0>)
+
+Changes: adapted from MLX (`EncodedRow` and fixed `batch_size` chunks) to
+candle's `TextEmbedder` with exact per-row token lengths, dynamic micro-batch
+packing under `batch_size`, `max_batch_tokens`, and `ATTENTION_BYTES_BUDGET`,
+and async per-batch deadline execution.
+
 ## Test fixtures
 
 `crates/inl-text/tests/fixtures/tiny_embeddinggemma2` and
