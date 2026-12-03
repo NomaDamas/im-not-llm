@@ -376,13 +376,15 @@ impl Attention {
         })
     }
 
-    /// `mask` is additive, `[batch, 1, seq, seq]` in f32; `None` lets every
-    /// position attend to every other.
+    /// `mask` is additive, `[batch, 1, seq, seq]` in f32 (for eager) or in
+    /// the model dtype (for Metal SDPA); `None` lets every position attend to
+    /// every other.
     fn forward(
         &self,
         hidden: &Tensor,
         rotary: (&Tensor, &Tensor),
         mask: Option<&Tensor>,
+        backend: AttentionBackend,
     ) -> Result<Tensor> {
         let (batch, seq, _) = hidden.dims3()?;
         let dim = self.head_dim;
@@ -406,6 +408,17 @@ impl Attention {
             .contiguous()?;
         let v = candle_nn::ops::rms_norm(&v, &self.v_ones, self.eps)?.transpose(1, 2)?;
         let v = v.contiguous()?;
+
+        if backend == AttentionBackend::MetalSdpa {
+            let expanded_mask = match mask {
+                Some(m) => Some(m.expand((batch, self.heads, seq, seq))?),
+                None => None,
+            };
+            return candle_nn::ops::sdpa(&q, &k, &v, expanded_mask.as_ref(), false, 1.0, 1.0)?
+                .transpose(1, 2)?
+                .reshape((batch, seq, self.heads * dim))?
+                .apply(&self.o_proj);
+        }
 
         // Grouped-query attention: query head `h` reads KV head `h / groups`.
         // The KV heads are repeated rather than the query rows stacked, which
@@ -476,10 +489,11 @@ impl Layer {
         per_layer_input: &Tensor,
         rotary: (&Tensor, &Tensor),
         mask: Option<&Tensor>,
+        backend: AttentionBackend,
     ) -> Result<Tensor> {
         let attended = self
             .attention
-            .forward(&hidden.apply(&self.input_norm)?, rotary, mask)?
+            .forward(&hidden.apply(&self.input_norm)?, rotary, mask, backend)?
             .apply(&self.post_attention_norm)?;
         let hidden = (hidden + attended)?;
         let mlp = hidden
@@ -534,12 +548,18 @@ pub struct Gemma2Model {
     sliding_rotary: RotaryTable,
     full_rotary: RotaryTable,
     cfg: Config,
+    backend: AttentionBackend,
     device: Device,
     dtype: DType,
 }
 
 impl Gemma2Model {
-    fn new(cfg: Config, vb: VarBuilder, positions: usize) -> Result<Self> {
+    fn new(
+        cfg: Config,
+        vb: VarBuilder,
+        backend: AttentionBackend,
+        positions: usize,
+    ) -> Result<Self> {
         let dtype = vb.dtype();
         let embed_tokens =
             candle_nn::embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))?;
@@ -598,6 +618,7 @@ impl Gemma2Model {
             full_rotary,
             device: vb.device().clone(),
             dtype,
+            backend,
             cfg,
         })
     }
@@ -629,8 +650,13 @@ impl Gemma2Model {
             .reshape((batch, seq, layers, self.cfg.hidden_size_per_layer_input))?
             .apply(&self.ple_norm)?;
 
-        let full_mask = attention_mask(lens, seq, None, &self.device)?;
-        let sliding_mask = attention_mask(lens, seq, Some(self.cfg.sliding_window), &self.device)?;
+        let mut full_mask = attention_mask(lens, seq, None, &self.device)?;
+        let mut sliding_mask =
+            attention_mask(lens, seq, Some(self.cfg.sliding_window), &self.device)?;
+        if self.backend == AttentionBackend::MetalSdpa && self.dtype != DType::F32 {
+            full_mask = full_mask.map(|m| m.to_dtype(self.dtype)).transpose()?;
+            sliding_mask = sliding_mask.map(|m| m.to_dtype(self.dtype)).transpose()?;
+        }
         let sliding_rows = self.sliding_rotary.rows(seq)?;
         let full_rows = self.full_rotary.rows(seq)?;
 
@@ -641,7 +667,7 @@ impl Gemma2Model {
                 LayerKind::Sliding => (&sliding_rows, sliding_mask.as_ref()),
                 LayerKind::Full => (&full_rows, full_mask.as_ref()),
             };
-            hidden = layer.forward(&hidden, &per_layer_input, (cos, sin), mask)?;
+            hidden = layer.forward(&hidden, &per_layer_input, (cos, sin), mask, self.backend)?;
         }
         let hidden = hidden.apply(&self.norm)?;
 
@@ -667,6 +693,48 @@ pub struct Gemma2Embedder {
     tokenizer: Tokenizer,
 }
 
+fn resolve_gemma2_backend(
+    request: AttentionRequest,
+    device: &Device,
+    dtype: DType,
+    cfg: &Config,
+) -> InlResult<AttentionBackend> {
+    let all_layers_metal_sdpa = || {
+        device.is_metal()
+            && (0..cfg.num_hidden_layers).all(|index| {
+                AttentionBackend::resolve(
+                    AttentionRequest::Fused,
+                    device,
+                    dtype,
+                    cfg.layer(index).head_dim,
+                )
+                .is_ok_and(|backend| backend == AttentionBackend::MetalSdpa)
+            })
+    };
+    match request {
+        AttentionRequest::Eager => Ok(AttentionBackend::Eager),
+        AttentionRequest::Auto => Ok(if all_layers_metal_sdpa() {
+            AttentionBackend::MetalSdpa
+        } else {
+            AttentionBackend::Eager
+        }),
+        AttentionRequest::Fused => {
+            if all_layers_metal_sdpa() {
+                Ok(AttentionBackend::MetalSdpa)
+            } else {
+                Err(InlError::Inference(
+                    "EmbeddingGemma 2 fused attention requires Metal with supported layer head_dims"
+                        .to_string(),
+                ))
+            }
+        }
+        AttentionRequest::Tiled => Err(InlError::Inference(
+            "EmbeddingGemma 2 supports only attention = \"auto\", \"eager\", or \"fused\""
+                .to_string(),
+        )),
+    }
+}
+
 impl Gemma2Embedder {
     pub fn from_hf(options: &LoadOptions<'_>) -> InlResult<Self> {
         let load_error = |what: &str, error: &dyn std::fmt::Display| {
@@ -689,23 +757,17 @@ impl Gemma2Embedder {
                     .to_string(),
             ));
         }
-        if !matches!(
-            options.attention,
-            AttentionRequest::Auto | AttentionRequest::Eager
-        ) {
-            return Err(InlError::Inference(
-                "EmbeddingGemma 2 supports only attention = \"auto\" or \"eager\"".to_string(),
-            ));
-        }
         let source = ModelSource::resolve(options.repo_id, options.default_cache_dir.clone())?;
         let config_path = source.fetch("config.json")?;
         let config = Config::parse(&std::fs::read(config_path)?)?;
+        let backend =
+            resolve_gemma2_backend(options.attention, options.device, options.dtype, &config)?;
         let weights = source.weight_files()?;
         // SAFETY: the safetensors files are not modified while the model is loaded.
         let vb =
             unsafe { VarBuilder::from_mmaped_safetensors(&weights, options.dtype, options.device) }
                 .map_err(|e| load_error("weight load failed", &e))?;
-        let model = Gemma2Model::new(config, vb.pp("language_model"), options.max_length)
+        let model = Gemma2Model::new(config, vb.pp("language_model"), backend, options.max_length)
             .map_err(|e| load_error("build failed", &e))?;
         let tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
             .map_err(|e| load_error("tokenizer parse failed", &e))?;
@@ -732,7 +794,7 @@ impl Gemma2Embedder {
     }
 
     pub fn backend(&self) -> AttentionBackend {
-        AttentionBackend::Eager
+        self.model.backend
     }
 
     /// The compute device the weights live on.
@@ -1119,5 +1181,28 @@ mod tests {
             assert!(task.prefix().starts_with("task: "), "{task:?}");
             assert!(task.is_query(), "{task:?}");
         }
+    }
+
+    #[test]
+    fn resolve_backend_selects_eager_on_cpu_and_rejects_fused_on_cpu() {
+        let bytes = std::fs::read(fixture_dir().join("config.json")).unwrap();
+        let config = Config::parse(&bytes).unwrap();
+        assert_eq!(
+            resolve_gemma2_backend(AttentionRequest::Auto, &Device::Cpu, DType::F32, &config)
+                .unwrap(),
+            AttentionBackend::Eager
+        );
+        assert_eq!(
+            resolve_gemma2_backend(AttentionRequest::Eager, &Device::Cpu, DType::F32, &config)
+                .unwrap(),
+            AttentionBackend::Eager
+        );
+        assert!(resolve_gemma2_backend(
+            AttentionRequest::Fused,
+            &Device::Cpu,
+            DType::F32,
+            &config
+        )
+        .is_err());
     }
 }
