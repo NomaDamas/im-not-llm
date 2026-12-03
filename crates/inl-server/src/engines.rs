@@ -145,6 +145,24 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
             Ok(Engine::dense(Arc::new(embedder)))
         }
         EngineKind::Sparse => {
+            #[cfg(feature = "ort")]
+            if let Some(options) = ort_sparse_options(model.clone(), args)? {
+                let encoder = inl_ort::OrtSparseEncoder::new(options)?;
+                return Ok(Engine::sparse(Arc::new(encoder)));
+            }
+            #[cfg(not(feature = "ort"))]
+            if matches!(
+                args.device
+                    .as_deref()
+                    .map(|d| d.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some(ORT_DEVICE) | Some(DIRECTML_DEVICE) | Some("dml")
+            ) {
+                return Err(InlError::Config(format!(
+                    "--device {} requires building inl-server with the `ort` feature",
+                    args.device.as_deref().unwrap_or(ORT_DEVICE)
+                )));
+            }
             let options = inl_sparse::SparseOptions {
                 id: model,
                 device: args.device.clone(),
@@ -187,6 +205,35 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
 
 /// The `--device` that selects the Apple Neural Engine.
 pub const ANE_DEVICE: &str = "ane";
+
+/// The `--device` values that select the ONNX Runtime sparse encoder.
+pub const ORT_DEVICE: &str = "ort";
+pub const DIRECTML_DEVICE: &str = "directml";
+
+#[cfg(feature = "ort")]
+fn ort_sparse_options(
+    model: String,
+    args: &EngineArgs,
+) -> Result<Option<inl_ort::OrtSparseOptions>> {
+    let device = match args
+        .device
+        .as_deref()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(ORT_DEVICE) => inl_ort::OrtDevice::Cpu,
+        Some(DIRECTML_DEVICE) | Some("dml") => inl_ort::OrtDevice::DirectMl,
+        _ => return Ok(None),
+    };
+    let precision = inl_ort::OrtPrecision::parse(args.dtype.as_deref())?;
+    Ok(Some(inl_ort::OrtSparseOptions {
+        id: model,
+        device,
+        precision,
+        cache_dir: args.cache_dir.clone(),
+        ..inl_ort::OrtSparseOptions::default()
+    }))
+}
 
 /// The Neural Engine serves `model` as `kind` here without being asked: an
 /// Apple silicon Mac, no device named (or `auto`), no dtype other than f16
@@ -512,5 +559,87 @@ mod tests {
             device(EngineKind::Sparse, Some(DEFAULT_DENSE_MODEL), None, None),
             None
         );
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn ort_and_directml_route_sparse_engine_options() {
+        let ort_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("ort".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("ort should route to OrtSparseOptions");
+        assert_eq!(ort_opts.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(ort_opts.precision, inl_ort::OrtPrecision::Auto);
+
+        let dml_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("DirectML".into()),
+                dtype: Some("f16".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("directml should route to OrtSparseOptions");
+        assert_eq!(dml_opts.device, inl_ort::OrtDevice::DirectMl);
+        assert_eq!(dml_opts.precision, inl_ort::OrtPrecision::Fp16);
+
+        let int8_opts = ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("ort".into()),
+                dtype: Some("int8".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .expect("ort int8 should route to OrtSparseOptions");
+        assert_eq!(int8_opts.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(int8_opts.precision, inl_ort::OrtPrecision::Int8);
+
+        assert!(ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("directml".into()),
+                dtype: Some("bf16".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .is_err());
+
+        assert!(ort_sparse_options(
+            DEFAULT_SPARSE_MODEL.to_string(),
+            &EngineArgs {
+                device: Some("cpu".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn build_sparse_with_ort_and_directml_constructs_sparse_engine() {
+        for dev in ["ort", "directml"] {
+            assert_eq!(
+                device(EngineKind::Sparse, None, Some(dev), None).as_deref(),
+                Some(dev)
+            );
+            let engine = build(
+                EngineKind::Sparse,
+                &EngineArgs {
+                    device: Some(dev.into()),
+                    ..EngineArgs::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(engine.kind(), EngineKind::Sparse);
+        }
     }
 }

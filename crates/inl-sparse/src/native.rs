@@ -545,7 +545,7 @@ fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>]) -> Result<Vec<SparseVector>>
 
 /// Input indices ordered by token length, longest first; equal lengths keep
 /// their input order, so the result is deterministic.
-pub(crate) fn longest_first(lengths: &[usize]) -> Vec<usize> {
+pub fn longest_first(lengths: &[usize]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(lengths[index]));
     order
@@ -554,7 +554,7 @@ pub(crate) fn longest_first(lengths: &[usize]) -> Vec<usize> {
 /// Split inputs (by token length, in order) into consecutive batches of at
 /// most `batch_size` inputs and `max_batch_tokens` padded tokens
 /// (`inputs x longest`). A single input always forms a batch on its own.
-pub(crate) fn plan_batches(
+pub fn plan_batches(
     lengths: &[usize],
     batch_size: usize,
     max_batch_tokens: usize,
