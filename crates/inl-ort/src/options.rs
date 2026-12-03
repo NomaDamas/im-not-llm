@@ -10,9 +10,11 @@ use std::path::PathBuf;
 /// Where the graph runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrtDevice {
-    /// DirectML when this build and machine have it, else the CPU.
+    /// CUDA when available (servers / NVIDIA workstations), else DirectML
+    /// (Windows WDDM AMD / Intel / NVIDIA GPUs), else CPU.
     #[default]
     Auto,
+    Cuda,
     DirectMl,
     Cpu,
 }
@@ -21,10 +23,11 @@ impl OrtDevice {
     pub fn parse(value: Option<&str>) -> Result<Self> {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("auto") => Ok(Self::Auto),
+            Some("cuda") | Some("gpu") => Ok(Self::Cuda),
             Some("directml") | Some("dml") => Ok(Self::DirectMl),
             Some("cpu") => Ok(Self::Cpu),
             Some(other) => Err(InlError::Config(format!(
-                "unknown ort device {other:?} (expected auto, directml or cpu)"
+                "unknown ort device {other:?} (expected auto, cuda, directml or cpu)"
             ))),
         }
     }
@@ -33,10 +36,11 @@ impl OrtDevice {
 /// Which exported graph to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrtPrecision {
-    /// FP16 on DirectML, INT8 on the CPU; the next best graph when the file is absent.
+    /// FP16 on GPU (CUDA / DirectML), FP32 (then FP16) on CPU. Never selects INT8 automatically.
     #[default]
     Auto,
     Fp16,
+    Bf16,
     Int8,
     Fp32,
 }
@@ -46,10 +50,11 @@ impl OrtPrecision {
         match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             None | Some("") | Some("auto") => Ok(Self::Auto),
             Some("fp16") | Some("f16") => Ok(Self::Fp16),
+            Some("bf16") => Ok(Self::Bf16),
             Some("int8") | Some("i8") => Ok(Self::Int8),
             Some("fp32") | Some("f32") => Ok(Self::Fp32),
             Some(other) => Err(InlError::Config(format!(
-                "unknown ort precision {other:?} (expected auto, fp16, int8 or fp32)"
+                "unknown ort precision {other:?} (expected auto, fp16, bf16, fp32 or int8)"
             ))),
         }
     }
@@ -59,6 +64,7 @@ impl OrtPrecision {
         match self {
             Self::Auto => None,
             Self::Fp16 => Some("model.fp16.onnx"),
+            Self::Bf16 => Some("model.bf16.onnx"),
             Self::Int8 => Some("model.int8.onnx"),
             Self::Fp32 => Some("model.fp32.onnx"),
         }
@@ -69,6 +75,7 @@ impl OrtPrecision {
         match self {
             Self::Auto => "auto",
             Self::Fp16 => "f16",
+            Self::Bf16 => "bf16",
             Self::Int8 => "int8",
             Self::Fp32 => "f32",
         }
@@ -184,6 +191,7 @@ impl OrtSparseOptions {
 /// The execution provider a session is built on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
+    Cuda,
     DirectMl,
     Cpu,
 }
@@ -191,59 +199,137 @@ pub enum Provider {
 impl Provider {
     pub fn label(self) -> &'static str {
         match self {
+            Self::Cuda => "cuda",
             Self::DirectMl => "directml",
             Self::Cpu => "cpu",
         }
     }
+
+    pub fn is_gpu(self) -> bool {
+        matches!(self, Self::Cuda | Self::DirectMl)
+    }
 }
 
-/// What [`plan`] decided: the provider and the graphs to try, best first.
+/// Which GPU execution providers this build and host report as available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProviderAvailability {
+    pub cuda: bool,
+    pub directml: bool,
+}
+
+/// What [`plan_with_availability`] decided: the provider chain (best first)
+/// and the graphs to try, best first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionPlan {
     pub provider: Provider,
+    /// Ordered providers to attempt at session build time (always starts with
+    /// `provider` and ends with `Provider::Cpu`).
+    pub providers: Vec<Provider>,
     pub precisions: Vec<OrtPrecision>,
     /// Why the provider is not the one asked for, when it is not.
     pub fallback: Option<String>,
 }
 
-/// Resolve `device` / `precision` against what the machine offers.
-///
-/// An explicit `directml` that is unavailable runs on the CPU and says why;
-/// an explicit INT8 never goes to DirectML (dynamic quantization uses
-/// integer MatMul kernels it does not have), so `auto` picks the CPU for it
-/// and an explicit `directml` + `int8` is a configuration error.
+/// Backwards-compatible wrapper for DirectML-only probing.
 pub fn plan(
     device: OrtDevice,
     precision: OrtPrecision,
     directml_available: bool,
 ) -> Result<ExecutionPlan> {
-    let wants_directml = match device {
-        OrtDevice::Cpu => false,
-        OrtDevice::DirectMl => true,
-        OrtDevice::Auto => directml_available && precision != OrtPrecision::Int8,
-    };
-    if device == OrtDevice::DirectMl && precision == OrtPrecision::Int8 {
+    plan_with_availability(
+        device,
+        precision,
+        ProviderAvailability {
+            cuda: false,
+            directml: directml_available,
+        },
+    )
+}
+
+/// Resolve `device` / `precision` against what the machine offers, serving both
+/// consumer Windows desktops (DirectML on WDDM AMD/Intel/NVIDIA GPUs) and
+/// Linux/Windows servers (CUDA on NVIDIA GPUs, with fallback to DirectML/CPU).
+///
+/// `Auto` never selects INT8 because dynamic INT8 quantization suffers severe
+/// accuracy degradation on non-VNNI AVX2 CPUs (`vpmaddubsw` saturation) and
+/// inconsistent speed across hardware. Explicit `int8` remains CPU-only.
+pub fn plan_with_availability(
+    device: OrtDevice,
+    precision: OrtPrecision,
+    avail: ProviderAvailability,
+) -> Result<ExecutionPlan> {
+    if matches!(device, OrtDevice::Cuda | OrtDevice::DirectMl) && precision == OrtPrecision::Int8 {
         return Err(InlError::Config(
-            "int8 graphs run on the CPU only; use precision fp16 with directml".to_string(),
+            "int8 graphs run on the CPU only; use precision fp16 or fp32 with GPU providers"
+                .to_string(),
         ));
     }
-    let (provider, fallback) = if wants_directml && directml_available {
-        (Provider::DirectMl, None)
-    } else if wants_directml {
-        (
-            Provider::Cpu,
-            Some("DirectML is not available in this build or on this machine".to_string()),
-        )
-    } else {
-        (Provider::Cpu, None)
+
+    let (provider, providers, fallback) = match device {
+        OrtDevice::Cpu => (Provider::Cpu, vec![Provider::Cpu], None),
+        OrtDevice::Auto => {
+            if precision == OrtPrecision::Int8 {
+                (Provider::Cpu, vec![Provider::Cpu], None)
+            } else {
+                let mut chain = Vec::with_capacity(3);
+                if avail.cuda {
+                    chain.push(Provider::Cuda);
+                }
+                if avail.directml {
+                    chain.push(Provider::DirectMl);
+                }
+                chain.push(Provider::Cpu);
+                (chain[0], chain, None)
+            }
+        }
+        OrtDevice::Cuda => {
+            if avail.cuda {
+                let mut chain = vec![Provider::Cuda];
+                if avail.directml {
+                    chain.push(Provider::DirectMl);
+                }
+                chain.push(Provider::Cpu);
+                (Provider::Cuda, chain, None)
+            } else if avail.directml {
+                (
+                    Provider::DirectMl,
+                    vec![Provider::DirectMl, Provider::Cpu],
+                    Some("CUDA is not available; falling back to DirectML".to_string()),
+                )
+            } else {
+                (
+                    Provider::Cpu,
+                    vec![Provider::Cpu],
+                    Some("CUDA is not available in this build or on this machine".to_string()),
+                )
+            }
+        }
+        OrtDevice::DirectMl => {
+            if avail.directml {
+                (
+                    Provider::DirectMl,
+                    vec![Provider::DirectMl, Provider::Cpu],
+                    None,
+                )
+            } else {
+                (
+                    Provider::Cpu,
+                    vec![Provider::Cpu],
+                    Some("DirectML is not available in this build or on this machine".to_string()),
+                )
+            }
+        }
     };
+
     let precisions = match (precision, provider) {
-        (OrtPrecision::Auto, Provider::DirectMl) => vec![OrtPrecision::Fp16, OrtPrecision::Fp32],
-        (OrtPrecision::Auto, Provider::Cpu) => vec![OrtPrecision::Int8, OrtPrecision::Fp32],
+        (OrtPrecision::Auto, p) if p.is_gpu() => vec![OrtPrecision::Fp16, OrtPrecision::Fp32],
+        (OrtPrecision::Auto, Provider::Cpu) => vec![OrtPrecision::Fp32, OrtPrecision::Fp16],
         (explicit, _) => vec![explicit],
     };
+
     Ok(ExecutionPlan {
         provider,
+        providers,
         precisions,
         fallback,
     })
@@ -257,12 +343,14 @@ mod tests {
     fn device_and_precision_parse_names_case_insensitively() {
         assert_eq!(OrtDevice::parse(None).unwrap(), OrtDevice::Auto);
         assert_eq!(OrtDevice::parse(Some("")).unwrap(), OrtDevice::Auto);
+        assert_eq!(OrtDevice::parse(Some("CUDA")).unwrap(), OrtDevice::Cuda);
+        assert_eq!(OrtDevice::parse(Some("gpu")).unwrap(), OrtDevice::Cuda);
         assert_eq!(
             OrtDevice::parse(Some("DirectML")).unwrap(),
             OrtDevice::DirectMl
         );
         assert_eq!(OrtDevice::parse(Some(" cpu ")).unwrap(), OrtDevice::Cpu);
-        assert!(OrtDevice::parse(Some("cuda")).is_err());
+        assert!(OrtDevice::parse(Some("rocm")).is_err());
         assert_eq!(
             OrtPrecision::parse(Some("INT8")).unwrap(),
             OrtPrecision::Int8
@@ -272,11 +360,15 @@ mod tests {
             OrtPrecision::Fp16
         );
         assert_eq!(
+            OrtPrecision::parse(Some("bf16")).unwrap(),
+            OrtPrecision::Bf16
+        );
+        assert_eq!(
             OrtPrecision::parse(Some("fp32")).unwrap(),
             OrtPrecision::Fp32
         );
         assert_eq!(OrtPrecision::parse(None).unwrap(), OrtPrecision::Auto);
-        assert!(OrtPrecision::parse(Some("bf16")).is_err());
+        assert!(OrtPrecision::parse(Some("fp8")).is_err());
     }
 
     #[test]
@@ -298,15 +390,41 @@ mod tests {
     }
 
     #[test]
-    fn auto_prefers_directml_fp16_then_cpu_int8() {
-        let gpu = plan(OrtDevice::Auto, OrtPrecision::Auto, true).unwrap();
-        assert_eq!(gpu.provider, Provider::DirectMl);
-        assert_eq!(gpu.precisions, vec![OrtPrecision::Fp16, OrtPrecision::Fp32]);
-        assert_eq!(gpu.fallback, None);
+    fn auto_prefers_cuda_then_directml_fp16_and_never_picks_int8() {
+        let server = plan_with_availability(
+            OrtDevice::Auto,
+            OrtPrecision::Auto,
+            ProviderAvailability {
+                cuda: true,
+                directml: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(server.provider, Provider::Cuda);
+        assert_eq!(
+            server.providers,
+            vec![Provider::Cuda, Provider::DirectMl, Provider::Cpu]
+        );
+        assert_eq!(
+            server.precisions,
+            vec![OrtPrecision::Fp16, OrtPrecision::Fp32]
+        );
+        assert_eq!(server.fallback, None);
+
+        let consumer = plan(OrtDevice::Auto, OrtPrecision::Auto, true).unwrap();
+        assert_eq!(consumer.provider, Provider::DirectMl);
+        assert_eq!(consumer.providers, vec![Provider::DirectMl, Provider::Cpu]);
+        assert_eq!(
+            consumer.precisions,
+            vec![OrtPrecision::Fp16, OrtPrecision::Fp32]
+        );
+        assert_eq!(consumer.fallback, None);
 
         let cpu = plan(OrtDevice::Auto, OrtPrecision::Auto, false).unwrap();
         assert_eq!(cpu.provider, Provider::Cpu);
-        assert_eq!(cpu.precisions, vec![OrtPrecision::Int8, OrtPrecision::Fp32]);
+        assert_eq!(cpu.providers, vec![Provider::Cpu]);
+        assert_eq!(cpu.precisions, vec![OrtPrecision::Fp32, OrtPrecision::Fp16]);
+        assert!(!cpu.precisions.contains(&OrtPrecision::Int8));
         assert_eq!(
             cpu.fallback, None,
             "auto choosing the CPU is not a fallback"
@@ -314,7 +432,19 @@ mod tests {
     }
 
     #[test]
-    fn explicit_directml_falls_back_to_cpu_with_a_reason() {
+    fn explicit_cuda_and_directml_fall_back_with_a_reason() {
+        let cuda_to_dml = plan_with_availability(
+            OrtDevice::Cuda,
+            OrtPrecision::Auto,
+            ProviderAvailability {
+                cuda: false,
+                directml: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cuda_to_dml.provider, Provider::DirectMl);
+        assert!(cuda_to_dml.fallback.is_some());
+
         let fell = plan(OrtDevice::DirectMl, OrtPrecision::Fp16, false).unwrap();
         assert_eq!(fell.provider, Provider::Cpu);
         assert_eq!(fell.precisions, vec![OrtPrecision::Fp16]);
@@ -326,11 +456,28 @@ mod tests {
     }
 
     #[test]
-    fn int8_never_lands_on_directml() {
-        let auto = plan(OrtDevice::Auto, OrtPrecision::Int8, true).unwrap();
+    fn int8_never_lands_on_gpu_providers() {
+        let auto = plan_with_availability(
+            OrtDevice::Auto,
+            OrtPrecision::Int8,
+            ProviderAvailability {
+                cuda: true,
+                directml: true,
+            },
+        )
+        .unwrap();
         assert_eq!(auto.provider, Provider::Cpu);
         assert_eq!(auto.precisions, vec![OrtPrecision::Int8]);
         assert!(plan(OrtDevice::DirectMl, OrtPrecision::Int8, true).is_err());
+        assert!(plan_with_availability(
+            OrtDevice::Cuda,
+            OrtPrecision::Int8,
+            ProviderAvailability {
+                cuda: true,
+                directml: false,
+            }
+        )
+        .is_err());
         assert_eq!(
             plan(OrtDevice::Cpu, OrtPrecision::Int8, true)
                 .unwrap()
@@ -340,15 +487,28 @@ mod tests {
     }
 
     #[test]
-    fn cpu_device_ignores_directml_availability() {
-        let plan = plan(OrtDevice::Cpu, OrtPrecision::Auto, true).unwrap();
+    fn cpu_device_ignores_gpu_availability() {
+        let plan = plan_with_availability(
+            OrtDevice::Cpu,
+            OrtPrecision::Auto,
+            ProviderAvailability {
+                cuda: true,
+                directml: true,
+            },
+        )
+        .unwrap();
         assert_eq!(plan.provider, Provider::Cpu);
+        assert_eq!(
+            plan.precisions,
+            vec![OrtPrecision::Fp32, OrtPrecision::Fp16]
+        );
         assert_eq!(plan.fallback, None);
     }
 
     #[test]
     fn precision_maps_to_the_exported_file_names() {
         assert_eq!(OrtPrecision::Fp16.file_name(), Some("model.fp16.onnx"));
+        assert_eq!(OrtPrecision::Bf16.file_name(), Some("model.bf16.onnx"));
         assert_eq!(OrtPrecision::Int8.file_name(), Some("model.int8.onnx"));
         assert_eq!(OrtPrecision::Fp32.file_name(), Some("model.fp32.onnx"));
         assert_eq!(OrtPrecision::Auto.file_name(), None);

@@ -1,4 +1,7 @@
-use crate::options::{plan, ExecutionPlan, OrtPrecision, OrtSparseOptions, Provider};
+use crate::options::{
+    plan_with_availability, ExecutionPlan, OrtPrecision, OrtSparseOptions, Provider,
+    ProviderAvailability,
+};
 use crate::pooling::{build_inputs, pool_max_logits, restore_order};
 use async_trait::async_trait;
 use inl_core::device::{model_cache_dir, LoadSlot};
@@ -34,6 +37,17 @@ fn ort_error(what: &str, error: impl std::fmt::Display) -> InlError {
     InlError::Inference(format!("ort sparse model {what}: {error}"))
 }
 
+#[cfg(feature = "cuda")]
+fn cuda_available() -> bool {
+    use ort::ep::ExecutionProvider;
+    ort::ep::CUDA::default().is_available().unwrap_or(false)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn cuda_available() -> bool {
+    false
+}
+
 #[cfg(feature = "directml")]
 fn directml_available() -> bool {
     use ort::ep::ExecutionProvider;
@@ -53,6 +67,14 @@ fn build_session(
     let mut builder =
         Session::builder()?.with_optimization_level(GraphOptimizationLevel::Level3)?;
     match provider {
+        Provider::Cuda => {
+            #[cfg(feature = "cuda")]
+            {
+                builder = builder.with_execution_providers([ort::ep::CUDA::default()
+                    .build()
+                    .error_on_failure()])?;
+            }
+        }
         Provider::DirectMl => {
             #[cfg(feature = "directml")]
             {
@@ -91,10 +113,13 @@ impl OrtSparseEncoder {
     }
 
     fn execution_plan(&self) -> Result<ExecutionPlan> {
-        plan(
+        plan_with_availability(
             self.options.device,
             self.options.precision,
-            directml_available(),
+            ProviderAvailability {
+                cuda: cuda_available(),
+                directml: directml_available(),
+            },
         )
     }
 
@@ -200,17 +225,37 @@ fn load(options: &OrtSparseOptions, execution: ExecutionPlan) -> Result<Loaded> 
             ))
         })?;
 
-    let (provider, session) =
-        match build_session(&model_path, execution.provider, options.intra_threads) {
-            Ok(session) => (execution.provider, session),
-            Err(error) if execution.provider == Provider::DirectMl => {
-                tracing::warn!(%error, "DirectML session failed; falling back to the CPU provider");
-                let session = build_session(&model_path, Provider::Cpu, options.intra_threads)
-                    .map_err(|error| ort_error("session build failed", error))?;
-                (Provider::Cpu, session)
+    let mut last_err = None;
+    let mut built = None;
+    for &candidate in &execution.providers {
+        match build_session(&model_path, candidate, options.intra_threads) {
+            Ok(session) => {
+                built = Some((candidate, session));
+                break;
             }
-            Err(error) => return Err(ort_error("session build failed", error)),
-        };
+            Err(error) => {
+                if candidate.is_gpu() {
+                    tracing::warn!(
+                        provider = candidate.label(),
+                        %error,
+                        "GPU ORT session failed; trying next execution provider"
+                    );
+                }
+                last_err = Some(error);
+            }
+        }
+    }
+    let (provider, session) = match built {
+        Some(pair) => pair,
+        None => {
+            return Err(ort_error(
+                "session build failed",
+                last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no execution provider available".to_string()),
+            ));
+        }
+    };
     if let Some(reason) = &execution.fallback {
         tracing::warn!(%reason, "ort sparse encoder runs on the CPU provider");
     }

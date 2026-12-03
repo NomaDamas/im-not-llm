@@ -23,6 +23,7 @@ accelerate = ["inl-core/accelerate", "inl-sparse/accelerate", "inl-late/accelera
 mkl = ["inl-core/mkl", "inl-sparse/mkl", "inl-late/mkl", "inl-text?/mkl", "inl-vision?/mkl"]
 ort = ["dep:inl-ort"]
 directml = ["ort", "inl-ort/directml"]
+ort-cuda = ["ort", "inl-ort/cuda"]
 
 [dependencies]
 inl-core.workspace = true
