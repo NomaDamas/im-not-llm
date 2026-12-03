@@ -31,7 +31,7 @@ use inl_core::{InlError, Result as InlResult};
 use candle_nn::{linear_no_bias, Activation, Linear, Module, VarBuilder};
 use serde::Deserialize;
 use std::collections::HashMap;
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{Tokenizer, TruncationParams};
 
 /// Added to masked attention scores. Finite on purpose: a row whose every key
 /// is masked (a padding query beyond the window of every real token) then
@@ -349,7 +349,6 @@ struct Attention {
     o_proj: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
-    /// All-ones weight of the weightless value norm.
     v_ones: Tensor,
     eps: f32,
     heads: usize,
@@ -376,9 +375,6 @@ impl Attention {
         })
     }
 
-    /// `mask` is additive, `[batch, 1, seq, seq]` in f32 (for eager) or in
-    /// the model dtype (for Metal SDPA); `None` lets every position attend to
-    /// every other.
     fn forward(
         &self,
         hidden: &Tensor,
@@ -404,17 +400,13 @@ impl Attention {
         let k = candle_nn::rotary_emb::rope(&k, rotary.0, rotary.1)?;
         let v = hidden
             .apply(&self.v_proj)?
-            .reshape((batch, seq, self.kv_heads, dim))?
+            .reshape((batch, seq, self.kv_heads, dim))?;
+        let v = candle_nn::ops::rms_norm(&v, &self.v_ones, self.eps)?
+            .transpose(1, 2)?
             .contiguous()?;
-        let v = candle_nn::ops::rms_norm(&v, &self.v_ones, self.eps)?.transpose(1, 2)?;
-        let v = v.contiguous()?;
 
         if backend == AttentionBackend::MetalSdpa {
-            let expanded_mask = match mask {
-                Some(m) => Some(m.expand((batch, self.heads, seq, seq))?),
-                None => None,
-            };
-            return candle_nn::ops::sdpa(&q, &k, &v, expanded_mask.as_ref(), false, 1.0, 1.0)?
+            return candle_nn::ops::sdpa(&q, &k, &v, mask, false, 1.0, 1.0)?
                 .transpose(1, 2)?
                 .reshape((batch, seq, self.heads * dim))?
                 .apply(&self.o_proj);
@@ -648,21 +640,31 @@ impl Gemma2Model {
         let layers = self.cfg.num_hidden_layers;
         let per_layer = (embeds.apply(&self.ple_projection)? * self.ple_scale)?
             .reshape((batch, seq, layers, self.cfg.hidden_size_per_layer_input))?
-            .apply(&self.ple_norm)?;
+            .apply(&self.ple_norm)?
+            .permute((2, 0, 1, 3))?
+            .contiguous()?;
 
         let mut full_mask = attention_mask(lens, seq, None, &self.device)?;
         let mut sliding_mask =
             attention_mask(lens, seq, Some(self.cfg.sliding_window), &self.device)?;
-        if self.backend == AttentionBackend::MetalSdpa && self.dtype != DType::F32 {
-            full_mask = full_mask.map(|m| m.to_dtype(self.dtype)).transpose()?;
-            sliding_mask = sliding_mask.map(|m| m.to_dtype(self.dtype)).transpose()?;
+        if self.backend == AttentionBackend::MetalSdpa {
+            let prepare = |m: Tensor| -> Result<Tensor> {
+                let m = if self.dtype != DType::F32 {
+                    m.to_dtype(self.dtype)?
+                } else {
+                    m
+                };
+                m.expand((batch, self.cfg.num_attention_heads, seq, seq))
+            };
+            full_mask = full_mask.map(prepare).transpose()?;
+            sliding_mask = sliding_mask.map(prepare).transpose()?;
         }
         let sliding_rows = self.sliding_rotary.rows(seq)?;
         let full_rows = self.full_rotary.rows(seq)?;
 
         let mut hidden = embeds.clone();
         for (index, layer) in self.layers.iter().enumerate() {
-            let per_layer_input = per_layer.narrow(2, index, 1)?.squeeze(2)?;
+            let per_layer_input = per_layer.get(index)?;
             let ((cos, sin), mask) = match layer.kind {
                 LayerKind::Sliding => (&sliding_rows, sliding_mask.as_ref()),
                 LayerKind::Full => (&full_rows, full_mask.as_ref()),
@@ -775,11 +777,7 @@ impl Gemma2Embedder {
     }
 
     fn new(model: Gemma2Model, mut tokenizer: Tokenizer, max_length: usize) -> InlResult<Self> {
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            direction: PaddingDirection::Right,
-            ..Default::default()
-        }));
+        tokenizer.with_padding(None);
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length,
@@ -828,8 +826,7 @@ impl Gemma2Embedder {
             .to_vec2::<f32>()
     }
 
-    /// Unit-length embeddings, one per input.
-    pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
+    pub fn encode_token_ids<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<u32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -837,27 +834,42 @@ impl Gemma2Embedder {
             .tokenizer
             .encode_batch(texts.iter().map(AsRef::as_ref).collect::<Vec<_>>(), true)
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-        let batch = encodings.len();
-        let seq = encodings[0].len();
+        Ok(encodings
+            .into_iter()
+            .map(|encoding| encoding.get_ids().to_vec())
+            .collect())
+    }
+
+    pub fn embed_token_ids(&self, rows: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = rows.len();
+        let seq = rows.iter().map(|row| row.len()).max().unwrap_or(0);
         if seq == 0 {
             candle_core::bail!("tokenizer produced no tokens");
         }
-        let mut ids = Vec::with_capacity(batch * seq);
+        let mut ids = vec![0u32; batch * seq];
         let mut lens = Vec::with_capacity(batch);
-        for encoding in &encodings {
-            ids.extend_from_slice(encoding.get_ids());
-            lens.push(
-                encoding
-                    .get_attention_mask()
-                    .iter()
-                    .filter(|&&mask| mask == 1)
-                    .count(),
-            );
+        for (i, row) in rows.iter().enumerate() {
+            let start = i * seq;
+            ids[start..start + row.len()].copy_from_slice(row);
+            lens.push(row.len());
         }
         let input_ids = Tensor::from_vec(ids, (batch, seq), &self.model.device)?;
         self.model
             .forward_pooled(&input_ids, &lens)?
             .to_vec2::<f32>()
+    }
+
+    /// Unit-length embeddings, one per input.
+    pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = self.encode_token_ids(texts)?;
+        let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+        self.embed_token_ids(&refs)
     }
 }
 
@@ -1046,6 +1058,28 @@ mod tests {
     fn empty_input_yields_no_embeddings() {
         let model = embedder(&Device::Cpu, DType::F32, 64);
         assert!(model.embed::<&str>(&[]).unwrap().is_empty());
+        assert!(model.embed_token_ids(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn encode_token_ids_and_embed_token_ids_match_embed() {
+        let golden = golden();
+        for case in &golden.cases {
+            let model = embedder(&Device::Cpu, DType::F32, case.max_length);
+            let direct = model.embed(&golden.texts).unwrap();
+            let encoded = model.encode_token_ids(&golden.texts).unwrap();
+            let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+            let pretokenized = model.embed_token_ids(&refs).unwrap();
+            assert_eq!(pretokenized.len(), direct.len());
+            for (row, (a, b)) in direct.iter().zip(&pretokenized).enumerate() {
+                let diff = max_diff(a, b);
+                assert!(
+                    diff < 1e-6,
+                    "max_length {} row {row} pretokenized differs from embed by {diff}",
+                    case.max_length
+                );
+            }
+        }
     }
 
     #[test]

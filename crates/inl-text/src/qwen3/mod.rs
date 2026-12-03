@@ -16,13 +16,13 @@
 pub use inl_core::attention::{AttentionBackend, AttentionRequest};
 
 use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::{linear, linear_no_bias, Activation, Linear, Module, VarBuilder};
+use candle_nn::{linear_no_bias, Activation, Linear, Module, VarBuilder};
 use inl_core::attention::{attend, BatchMask};
 use inl_core::hub::{hf_repo, safetensors_weight_files};
 use inl_core::{InlError, Result as InlResult};
 use serde::Deserialize;
 use std::path::PathBuf;
-use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+use tokenizers::{Tokenizer, TruncationParams};
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Config {
@@ -204,7 +204,7 @@ impl Attention {
         let kv_out = cfg.num_key_value_heads * head_dim;
         let projection = |inputs: usize, outputs: usize, name: &str| -> Result<Linear> {
             if cfg.attention_bias {
-                linear(inputs, outputs, vb.pp(name))
+                candle_nn::linear(inputs, outputs, vb.pp(name))
             } else {
                 linear_no_bias(inputs, outputs, vb.pp(name))
             }
@@ -411,12 +411,7 @@ impl Qwen3Embedder {
     }
 
     fn new(model: Qwen3Model, mut tokenizer: Tokenizer, max_length: usize) -> InlResult<Self> {
-        // Left padding keeps the last position a real token for last-token pooling.
-        tokenizer.with_padding(Some(PaddingParams {
-            strategy: PaddingStrategy::BatchLongest,
-            direction: PaddingDirection::Left,
-            ..Default::default()
-        }));
+        tokenizer.with_padding(None);
         tokenizer
             .with_truncation(Some(TruncationParams {
                 max_length,
@@ -434,8 +429,7 @@ impl Qwen3Embedder {
         self.model.backend
     }
 
-    /// Unit-length embeddings, one per input.
-    pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
+    pub fn encode_token_ids<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<u32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -443,22 +437,28 @@ impl Qwen3Embedder {
             .tokenizer
             .encode_batch(texts.iter().map(AsRef::as_ref).collect::<Vec<_>>(), true)
             .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-        let batch = encodings.len();
-        let seq = encodings[0].len();
+        Ok(encodings
+            .into_iter()
+            .map(|encoding| encoding.get_ids().to_vec())
+            .collect())
+    }
+
+    pub fn embed_token_ids(&self, rows: &[&[u32]]) -> Result<Vec<Vec<f32>>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch = rows.len();
+        let seq = rows.iter().map(|row| row.len()).max().unwrap_or(0);
         if seq == 0 {
             candle_core::bail!("tokenizer produced no tokens");
         }
-        let mut ids = Vec::with_capacity(batch * seq);
+        let mut ids = vec![0u32; batch * seq];
         let mut pad_lens = Vec::with_capacity(batch);
-        for encoding in &encodings {
-            ids.extend_from_slice(encoding.get_ids());
-            pad_lens.push(
-                encoding
-                    .get_attention_mask()
-                    .iter()
-                    .filter(|&&m| m == 0)
-                    .count(),
-            );
+        for (i, row) in rows.iter().enumerate() {
+            let pad = seq - row.len();
+            let start = i * seq + pad;
+            ids[start..start + row.len()].copy_from_slice(row);
+            pad_lens.push(pad);
         }
         let input_ids = Tensor::from_vec(ids, (batch, seq), &self.model.device)?;
         let pooled = self
@@ -467,6 +467,17 @@ impl Qwen3Embedder {
             .to_dtype(DType::F32)?;
         let norm = (pooled.sqr()?.sum_keepdim(1)? + 1e-12)?.sqrt()?;
         pooled.broadcast_div(&norm)?.to_vec2::<f32>()
+    }
+
+    /// Unit-length embeddings, one per input.
+    #[cfg(test)]
+    pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = self.encode_token_ids(texts)?;
+        let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+        self.embed_token_ids(&refs)
     }
 }
 
@@ -770,5 +781,28 @@ mod tests {
             Some("model.language_model")
         );
         assert!(parse_config(b"{}").is_err());
+    }
+
+    #[test]
+    fn encode_token_ids_and_embed_token_ids_match_embed() {
+        let model = embedder(&Device::Cpu, DType::F32, AttentionBackend::Eager);
+        let texts = ["a b c d e f a b c d", "a b", "c d e", "f"];
+        let direct = model.embed(&texts).unwrap();
+        let encoded = model.encode_token_ids(&texts).unwrap();
+        let refs: Vec<&[u32]> = encoded.iter().map(Vec::as_slice).collect();
+        let pretokenized = model.embed_token_ids(&refs).unwrap();
+        assert_eq!(pretokenized.len(), direct.len());
+        for (row, (a, b)) in direct.iter().zip(&pretokenized).enumerate() {
+            let diff = a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff < 1e-6,
+                "row {row} pretokenized differs from embed by {diff}"
+            );
+        }
+        assert!(model.embed_token_ids(&[]).unwrap().is_empty());
     }
 }

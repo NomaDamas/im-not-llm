@@ -102,11 +102,17 @@ impl NativeModel {
         })
     }
 
-    /// Unit-length embeddings, one per input.
-    fn embed(&self, texts: &[String]) -> candle_core::Result<Vec<Vec<f32>>> {
+    fn encode_token_ids(&self, texts: &[String]) -> candle_core::Result<Vec<Vec<u32>>> {
         match self {
-            Self::Qwen3(model) => model.embed(texts),
-            Self::Gemma2(model) => model.embed(texts),
+            Self::Qwen3(model) => model.encode_token_ids(texts),
+            Self::Gemma2(model) => model.encode_token_ids(texts),
+        }
+    }
+
+    fn embed_token_ids(&self, rows: &[&[u32]]) -> candle_core::Result<Vec<Vec<f32>>> {
+        match self {
+            Self::Qwen3(model) => model.embed_token_ids(rows),
+            Self::Gemma2(model) => model.embed_token_ids(rows),
         }
     }
 
@@ -563,10 +569,23 @@ impl TextEmbedder {
         let output_dim = loaded.output_dim;
         let model = loaded.model;
         let gate = loaded.gate;
-        let batches = if texts.len() <= 1 {
+        let model_for_encode = Arc::clone(&model);
+        let encoded = tokio::task::spawn_blocking(move || {
+            let model = model_for_encode.lock().map_err(|error| {
+                InlError::Inference(format!("native model lock poisoned: {error}"))
+            })?;
+            model.encode_token_ids(&texts).map_err(|error| {
+                InlError::Inference(format!("native tokenizer encode failed: {error}"))
+            })
+        })
+        .await
+        .map_err(|error| {
+            InlError::Inference(format!("native tokenizer join failed: {error}"))
+        })??;
+        let batches = if encoded.len() <= 1 {
             vec![vec![0]]
         } else {
-            let lengths = self.token_counts_of(&texts).await?;
+            let lengths: Vec<usize> = encoded.iter().map(Vec::len).collect();
             plan_sorted_batches(
                 &lengths,
                 self.batch_size,
@@ -577,17 +596,18 @@ impl TextEmbedder {
                 backend,
             )
         };
-        embed_in_sorted_batches(
+        embed_in_sorted_items(
             self.deadline,
             &gate,
             batch_timeout,
-            texts,
+            encoded,
             batches,
-            move |chunk: &[String]| {
+            move |rows: &[&Vec<u32>]| {
+                let slices: Vec<&[u32]> = rows.iter().map(|row| row.as_slice()).collect();
                 let model = model.lock().map_err(|error| {
                     InlError::Inference(format!("native model lock poisoned: {error}"))
                 })?;
-                let mut vectors = model.embed(chunk).map_err(|error| {
+                let mut vectors = model.embed_token_ids(&slices).map_err(|error| {
                     InlError::Inference(format!("native embedding failed: {error}"))
                 })?;
                 if let Some(dim) = output_dim {
@@ -675,6 +695,7 @@ where
 /// Adapted from `EmbeddingEngine::run_rows` in mlxcel
 /// (`src/embeddings/engine.rs`, Copyright 2025-2026 Lablup Inc., Apache-2.0,
 /// <https://github.com/lablup/mlxcel>; see `THIRD_PARTY_NOTICES.md`).
+#[cfg(test)]
 async fn embed_in_sorted_batches<F>(
     deadline: &BatchDeadline,
     gate: &tokio::sync::Mutex<()>,
@@ -686,21 +707,40 @@ async fn embed_in_sorted_batches<F>(
 where
     F: Fn(&[String]) -> Result<Vec<Vec<f32>>> + Send + Sync + 'static,
 {
-    let total = texts.len();
-    let texts = Arc::new(texts);
+    embed_in_sorted_items(deadline, gate, batch_timeout, texts, batches, move |rows| {
+        let chunk: Vec<String> = rows.iter().map(|s| (*s).clone()).collect();
+        embed_batch(&chunk)
+    })
+    .await
+}
+
+async fn embed_in_sorted_items<T, F>(
+    deadline: &BatchDeadline,
+    gate: &tokio::sync::Mutex<()>,
+    batch_timeout: Duration,
+    items: Vec<T>,
+    batches: Vec<Vec<usize>>,
+    embed_batch: F,
+) -> Result<Vec<Vec<f32>>>
+where
+    T: Send + Sync + 'static,
+    F: Fn(&[&T]) -> Result<Vec<Vec<f32>>> + Send + Sync + 'static,
+{
+    let total = items.len();
+    let items = Arc::new(items);
     let embed_batch = Arc::new(embed_batch);
     let mut ordered: Vec<Option<Vec<f32>>> = vec![None; total];
     for indices in batches {
-        let batch_texts = Arc::clone(&texts);
+        let batch_items = Arc::clone(&items);
         let embed_batch = Arc::clone(&embed_batch);
         let expected = indices.len();
         let batch_indices = indices.clone();
         let _turn = gate.lock().await;
         let vectors = deadline
             .run("native embedding batch", batch_timeout, move || {
-                let chunk: Vec<String> = batch_indices
+                let chunk: Vec<&T> = batch_indices
                     .iter()
-                    .map(|&index| batch_texts[index].clone())
+                    .map(|&index| &batch_items[index])
                     .collect();
                 embed_batch(&chunk)
             })
