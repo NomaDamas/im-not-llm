@@ -117,6 +117,13 @@ def to_fp16(src: Path, dst: Path) -> None:
 
     model = onnx.load(str(src), load_external_data=True)
     converted = convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=True)
+    del converted.graph.value_info[:]
+    out_names = {o.name for o in converted.graph.output}
+    for node in converted.graph.node:
+        if node.op_type == "Cast" and not (set(node.output) & out_names):
+            for attr in node.attribute:
+                if attr.name == "to" and attr.i == 1:
+                    attr.i = 10
     onnx.save(converted, str(dst), save_as_external_data=False)
 
 
@@ -217,7 +224,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", default=DEFAULT_MODEL, help="HF repo id or local snapshot directory")
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--precisions", default="fp32,fp16,int8")
+    parser.add_argument("--precisions", default="fp32,fp16")
     parser.add_argument("--quantize-decoder", action="store_true", help="also int8 the vocabulary decoder MatMul")
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--skip-check", action="store_true")

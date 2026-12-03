@@ -1,6 +1,6 @@
 [package]
 name = "inl-ort"
-description = "Learned-sparse (SPLADE) encoder on ONNX Runtime: DirectML FP16 on Windows GPUs, INT8 / FP16 / FP32 on the CPU"
+description = "Learned-sparse (SPLADE) encoder on ONNX Runtime: CUDA / DirectML FP16 on GPUs, FP32 / FP16 on the CPU"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -13,8 +13,10 @@ categories.workspace = true
 
 [features]
 default = []
-# Windows DirectML execution provider (Intel / AMD / NVIDIA / Qualcomm GPUs).
+# Windows DirectML execution provider (AMD / Intel / NVIDIA / Qualcomm WDDM GPUs).
 directml = ["ort/directml"]
+# NVIDIA CUDA execution provider (Linux / Windows servers and workstations with CUDA).
+cuda = ["ort/cuda"]
 
 [dependencies]
 inl-core.workspace = true
