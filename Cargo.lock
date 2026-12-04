@@ -1765,7 +1765,7 @@ dependencies = [
 
 [[package]]
 name = "inl-ort"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "inl-core",
@@ -1780,7 +1780,7 @@ dependencies = [
 
 [[package]]
 name = "inl-server"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "async-trait",
  "axum",
