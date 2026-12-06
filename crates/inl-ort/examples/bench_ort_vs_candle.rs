@@ -1,16 +1,3 @@
-//! Candle vs ONNX Runtime sparse encoding: throughput, peak RSS, parity.
-//!
-//! Run one engine per process so peak RSS is its own:
-//!
-//! ```text
-//! cargo run --release -p inl-ort --example bench_ort_vs_candle -- \
-//!     --engine candle|ort-fp32|ort-int8|ort-fp16 [--model-dir DIR] \
-//!     [--set short|long] [--n N] [--threads N] [--max-batch-tokens N] [--write-ref F | --ref F]
-//! ```
-//!
-//! `--write-ref` stores the vectors, `--ref` scores this run against them
-//! (mean cosine, mean top-64 overlap). Prints one JSON object.
-
 use inl_ort::{OrtDevice, OrtPrecision, OrtSparseEncoder, OrtSparseOptions};
 use inl_sparse::{SparseEncoder, SparseOptions, SparseVector};
 use std::time::Instant;

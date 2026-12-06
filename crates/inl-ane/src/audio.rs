@@ -1,42 +1,26 @@
-//! The host half of the EmbeddingGemma 2 audio functions of an ANE audio package.
-//!
-//! `audio_{S}` takes a clip's log-mel frames (4 S of them, zero past the clip) and three masks the host builds,
-//! and returns `S` soft tokens of the text tower's width, the first `tokens` of which are the clip's. The log-mel
-//! features themselves are computed by `inl-vision` (the same code the Metal engine runs); everything here is plain
-//! Rust, so the contract is tested on any machine.
-
 use half::f16;
 use inl_core::{InlError, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-/// Log-mel bins of a frame.
 pub(crate) const MEL_BINS: usize = 128;
-/// Width of one soft token (the text tower's hidden size).
 pub(crate) const TOKEN_WIDTH: usize = 512;
-/// Frames each frame attends to: itself and the 11 before it.
 pub(crate) const WINDOW: usize = 12;
 /// The additive mask value of a hidden key (fp16 safe).
 const HIDDEN: f32 = -1e4;
 
-/// `manifest.json` → `audio`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct AudioManifest {
-    /// The `.mlpackage` family name in `packages`.
     pub package: String,
-    /// Functions by name (`audio_125`, ...).
     pub functions: BTreeMap<String, AudioFunction>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub(crate) struct AudioFunction {
-    /// Soft tokens the function returns rows for (`S`).
     pub tokens: usize,
-    /// Log-mel frames it takes (`4 S`).
     pub frames: usize,
 }
 
-/// One clip's log-mel frames, `[frames, 128]` row-major; rows from `valid` on are zero.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AudioInput<'a> {
     pub data: &'a [f32],
@@ -44,20 +28,14 @@ pub(crate) struct AudioInput<'a> {
     pub valid: usize,
 }
 
-/// The inputs of `audio_{S}` for one clip (`band` is constant: see [`band`]).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct AudioFeed {
-    /// `[4 S, 128]`.
     pub features: Vec<f16>,
-    /// `[2 S]`: 1 for the first `ceil(valid / 2)` rows.
     pub keep1: Vec<f16>,
-    /// `[S, S]`: 0 where `0 <= t - s < 12` and `s < tokens`, else -10000.
     pub bias: Vec<f16>,
-    /// Soft tokens the clip produces.
     pub tokens: usize,
 }
 
-/// Soft tokens a clip of `valid` real frames produces: two stride-2 convolutions.
 pub(crate) fn tokens_of(valid: usize) -> usize {
     valid.div_ceil(2).div_ceil(2)
 }
@@ -67,7 +45,6 @@ impl AudioManifest {
         format!("audio_{tokens}")
     }
 
-    /// The smallest function that holds `tokens` soft tokens, as `(name, function)`.
     pub(crate) fn function_for(&self, tokens: usize) -> Result<(String, AudioFunction)> {
         let by_size = self.functions_by_size();
         by_size
@@ -82,7 +59,6 @@ impl AudioManifest {
             })
     }
 
-    /// Every function, smallest first.
     pub(crate) fn functions_by_size(&self) -> Vec<(String, AudioFunction)> {
         let mut functions: Vec<_> = self
             .functions
@@ -94,8 +70,6 @@ impl AudioManifest {
     }
 }
 
-/// `band[d, t, s] = 1` where `t - s == d`: the diagonals the relative-position term lands on
-/// (`[12, S, S]` fp16, a constant of the function).
 pub(crate) fn band(tokens: usize) -> Vec<f16> {
     let mut band = vec![f16::ZERO; WINDOW * tokens * tokens];
     for distance in 0..WINDOW.min(tokens) {
@@ -106,7 +80,6 @@ pub(crate) fn band(tokens: usize) -> Vec<f16> {
     band
 }
 
-/// The inputs of `function` for `input`.
 pub(crate) fn feed(input: &AudioInput<'_>, function: &AudioFunction) -> Result<AudioFeed> {
     let AudioInput {
         data,
@@ -125,8 +98,6 @@ pub(crate) fn feed(input: &AudioInput<'_>, function: &AudioFunction) -> Result<A
             function.frames
         )));
     }
-    // The extractor may end a clip with one more frame than it has real ones (zero, over the
-    // end padding); a function of exactly the clip's length has no room for it.
     if data[function.frames.min(frames) * MEL_BINS..]
         .iter()
         .any(|&value| value != 0.0)
@@ -161,7 +132,6 @@ pub(crate) fn feed(input: &AudioInput<'_>, function: &AudioFunction) -> Result<A
     })
 }
 
-/// `tokens @ digest`: `[n, 512] x [512, 8] -> [n, 8]`, in f32.
 pub(crate) fn project(tokens: &[f16], digest: &[f32]) -> Vec<f32> {
     let columns = digest.len() / TOKEN_WIDTH;
     let mut out = vec![0f32; tokens.len() / TOKEN_WIDTH * columns];
@@ -191,7 +161,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A function of `tokens` soft tokens (`4 * tokens` frames), for tests.
     fn function(tokens: usize) -> AudioFunction {
         AudioFunction {
             tokens,
@@ -199,7 +168,6 @@ mod tests {
         }
     }
 
-    /// `frames` rows of the value `v`, the first `valid` of them real.
     fn rows(frames: usize, valid: usize, v: f32) -> Vec<f32> {
         (0..frames * MEL_BINS)
             .map(|i| if i / MEL_BINS < valid { v } else { 0.0 })
@@ -212,7 +180,6 @@ mod tests {
 
     #[test]
     fn tokens_follow_two_stride_two_convolutions() {
-        // The fixture clip: 329 real frames give 83 tokens; a 30 s clip gives 750.
         assert_eq!(tokens_of(329), 83);
         assert_eq!(tokens_of(2999), 750);
         assert_eq!(tokens_of(3000), 750);
@@ -266,7 +233,6 @@ mod tests {
 
     #[test]
     fn the_bias_shows_only_the_window_and_only_real_keys() {
-        // 16 tokens (64 frames); a clip of 50 real frames has ceil(25 / 2) = 13 tokens.
         let function = function(16);
         let data = rows(64, 50, 1.0);
         let feed = feed(
@@ -330,7 +296,6 @@ mod tests {
 
     #[test]
     fn a_trailing_zero_frame_past_the_function_is_dropped_but_a_real_one_is_not() {
-        // 64 real frames fill a 16-token function; the extractor's extra padding frame is zero.
         let function = function(16);
         let data = rows(65, 64, 1.0);
         let input = AudioInput {
@@ -339,7 +304,6 @@ mod tests {
             valid: 64,
         };
         assert_eq!(feed(&input, &function).unwrap().tokens, 16);
-        // The same, but the frame past the function is not padding: an inconsistent input.
         let mut data = rows(65, 64, 1.0);
         data[64 * MEL_BINS] = 3.0;
         let input = AudioInput {
@@ -360,7 +324,6 @@ mod tests {
             valid: 68,
         };
         assert!(feed(&input, &function).is_err());
-        // And a buffer that does not match its stated frame count.
         let short = rows(10, 10, 1.0);
         assert!(feed(
             &AudioInput {
@@ -375,8 +338,6 @@ mod tests {
 
     #[test]
     fn the_projection_is_a_matrix_product_in_f32() {
-        // Two tokens of width 512 with ones in the first two channels; a digest whose
-        // first two rows are [1, 0, ...] and [0, 2, ...].
         let mut tokens = vec![f16::ZERO; 2 * TOKEN_WIDTH];
         tokens[0] = f16::from_f32(3.0);
         tokens[1] = f16::from_f32(5.0);

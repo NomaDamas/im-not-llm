@@ -1,7 +1,3 @@
-//! In-process native embedder (Qwen3 and EmbeddingGemma 2 on candle). The
-//! models live in [`crate::qwen3`] and [`crate::gemma2`]; this module owns
-//! device/dtype selection, batching and the per-batch deadline.
-
 use crate::gemma2::{self, Gemma2Embedder};
 use crate::qwen3::{AttentionBackend, AttentionRequest, LoadOptions, Qwen3Embedder};
 use async_trait::async_trait;
@@ -22,13 +18,10 @@ use tokio::sync::OnceCell;
 
 pub(crate) const DEFAULT_MAX_LENGTH: usize = 2048;
 
-/// Default number of inputs in one forward pass.
 pub(crate) const DEFAULT_BATCH_SIZE: usize = 64;
 
-/// Default cap on padded tokens (`inputs x longest input`) per forward pass.
 pub(crate) const DEFAULT_MAX_BATCH_TOKENS: usize = 4096;
 
-/// Default deadline for one forward pass, in seconds.
 pub(crate) const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 #[cfg(test)]
@@ -54,12 +47,9 @@ fn tokenized_length_short_control_stays_below_limit() {
 /// no throughput because attention is already compute-bound there.
 const ATTENTION_BYTES_BUDGET: usize = 1 << 30;
 
-/// Qwen3 uses byte-level BPE, so a text never tokenizes to more tokens than
-/// its UTF-8 byte length. This slack covers template/special tokens.
 #[cfg(test)]
 const SPECIAL_TOKEN_SLACK: usize = 8;
 
-/// The model family behind a native model id, read from its `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Architecture {
     Qwen3,
@@ -67,8 +57,6 @@ pub enum Architecture {
 }
 
 impl Architecture {
-    /// `model` is a Hugging Face repo id or a local model directory. Anything
-    /// that is not an EmbeddingGemma 2 checkpoint loads as Qwen3, as before.
     fn detect(model: &str, cache_dir: PathBuf) -> Result<Self> {
         let path = ModelSource::resolve(model, cache_dir)?.fetch("config.json")?;
         let config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
@@ -79,7 +67,6 @@ impl Architecture {
         })
     }
 
-    /// Matryoshka output dimensions EmbeddingGemma 2 supports.
     fn matryoshka_dims(self) -> Option<&'static [usize]> {
         match self {
             Self::Gemma2 => Some(&[128, 256, 512, 768]),
@@ -88,7 +75,6 @@ impl Architecture {
     }
 }
 
-/// A loaded native embedding model.
 enum NativeModel {
     Qwen3(Box<Qwen3Embedder>),
     Gemma2(Box<Gemma2Embedder>),
@@ -102,7 +88,6 @@ impl NativeModel {
         })
     }
 
-    /// Unit-length embeddings, one per input.
     fn embed(&self, texts: &[String]) -> candle_core::Result<Vec<Vec<f32>>> {
         match self {
             Self::Qwen3(model) => model.embed(texts),
@@ -117,7 +102,6 @@ impl NativeModel {
         }
     }
 
-    /// Output vector length, before any Matryoshka truncation.
     fn dimension(&self) -> usize {
         match self {
             Self::Qwen3(model) => model.config().hidden_size,
@@ -136,67 +120,40 @@ impl NativeModel {
 #[derive(Clone)]
 struct LoadedModel {
     model: Arc<Mutex<NativeModel>>,
-    /// Serializes forward passes ahead of the deadline; see [`embed_in_batches`].
     gate: Arc<tokio::sync::Mutex<()>>,
     attention_heads: usize,
-    /// Output vector length (after [`resolve_output_dim`]).
     dimension: usize,
-    /// `cpu`, `metal:N` or `cuda:N`.
     device: String,
     dtype: DType,
     backend: AttentionBackend,
-    /// Padded-token cap for one forward pass (see [`effective_max_batch_tokens`]).
     max_batch_tokens: usize,
-    /// Deadline for one forward pass on the device the model loaded onto.
     batch_timeout: Duration,
-    /// Matryoshka truncation length, validated at load; `None` keeps the model
-    /// dimension.
     output_dim: Option<usize>,
 }
 
-/// What a host needs to record which embedding space the vectors belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextIdentity {
-    /// The model id as configured: a hub repo id or local directory.
     pub id: String,
     pub dimension: usize,
-    /// Resolved precision: `f32`, `f16` or `bf16`.
     pub dtype: &'static str,
-    /// Resolved device: `cpu`, `metal` or `cuda`.
     pub device: &'static str,
     pub max_length: usize,
 }
 
-/// Settings for a [`TextEmbedder`], with builder-style setters. Build one with
-/// [`TextOptions::default`] and `with_*`; only `id` has no usable default.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextOptions {
-    /// A Hugging Face repo id or a local model directory.
     pub id: String,
-    /// Compute device; `Auto` is Metal on macOS, else CUDA if built, else CPU.
     pub device: DeviceSpec,
-    /// Weight precision; `None` picks the device default (see [`default_dtype`]).
     pub dtype: Option<DtypeSpec>,
     pub attention: AttentionRequest,
-    /// Model context length in tokens.
     pub max_length: usize,
-    /// Inputs per forward pass.
     pub batch_size: usize,
-    /// Cap on padded tokens (`inputs x longest input`) per forward pass.
     pub max_batch_tokens: usize,
-    /// Deadline for one forward pass, used when `per_batch_timeout_seconds` is unset.
     pub timeout_seconds: u64,
-    /// Deadline for one forward pass, overriding `timeout_seconds`. At least
-    /// [`inl_core::device::CPU_BATCH_TIMEOUT`] on CPU unless set explicitly.
     pub per_batch_timeout_seconds: Option<u64>,
-    /// Directory for cached model files; `None` uses the shared cache.
     pub cache_dir: Option<PathBuf>,
-    /// Prefix prepended by [`TextEmbedder::embed_query`].
     pub query_prefix: Option<String>,
-    /// Prefix prepended by [`TextEmbedder::embed`].
     pub passage_prefix: Option<String>,
-    /// Matryoshka output dimension (EmbeddingGemma 2 only): one of the model's
-    /// supported sizes. `None` keeps the full dimension.
     pub output_dim: Option<usize>,
 }
 
@@ -290,29 +247,22 @@ impl TextOptions {
 pub struct TextEmbedder {
     model_id: String,
     device: DeviceSpec,
-    /// `None` picks the device's default (see [`default_dtype`]).
     dtype: Option<DtypeSpec>,
     attention: AttentionRequest,
     max_length: usize,
     batch_size: usize,
     max_batch_tokens: usize,
-    /// Deadline from the options (`per_batch_timeout_seconds`, else
-    /// `timeout_seconds`); see [`effective_batch_timeout`] for the CPU default.
     batch_timeout: Duration,
     batch_timeout_explicit: bool,
     cache_dir: Option<PathBuf>,
     query_prefix: Option<String>,
     passage_prefix: Option<String>,
-    /// Requested Matryoshka dimension, validated against the model at load.
     output_dim: Option<usize>,
     inner: LoadSlot<LoadedModel>,
     tokenizer: OnceCell<Tokenizer>,
     deadline: &'static BatchDeadline,
 }
 
-/// Process-wide: a timed-out native forward pass strands a thread (and the
-/// model it holds) until exit, so every [`TextEmbedder`] in the process must
-/// fail fast instead of loading another model.
 pub(crate) static NATIVE_DEADLINE: BatchDeadline = BatchDeadline::new();
 
 impl TextEmbedder {
@@ -370,8 +320,6 @@ impl TextEmbedder {
             .await
     }
 
-    /// How many of `texts` (passage prefix applied) reach `max_length` tokens
-    /// and are therefore truncated by the model.
     pub async fn count_truncated(&self, texts: &[String]) -> Result<usize> {
         let texts: Vec<String> = texts
             .iter()
@@ -382,9 +330,6 @@ impl TextEmbedder {
             .collect();
         let candidates: Vec<_> = texts
             .iter()
-            // Qwen3's byte-level BPE cannot produce more tokens than UTF-8
-            // bytes; this gate avoids tokenizing clearly short chunks while
-            // retaining multibyte text as a conservative candidate.
             .filter(|text| text.len() >= self.max_length)
             .collect();
         if candidates.is_empty() {
@@ -474,9 +419,6 @@ impl TextEmbedder {
             .await
     }
 
-    /// The embedding space this embedder produces. Loads the model if it is
-    /// not resident, because the device, dtype and dimension are only known
-    /// once it is.
     pub async fn identity(&self) -> Result<TextIdentity> {
         let loaded = self.model().await?;
         Ok(TextIdentity {
@@ -488,19 +430,14 @@ impl TextEmbedder {
         })
     }
 
-    /// Release the model weights. The next embed reloads them. A forward pass
-    /// already running keeps its own handle and finishes first. Returns true
-    /// when a model was resident.
     pub async fn unload(&self) -> bool {
         self.inner.unload().await
     }
 
-    /// True while the model weights are resident.
     pub fn is_loaded(&self) -> bool {
         self.inner.is_loaded()
     }
 
-    /// Tokens per text as the model sees it before truncation.
     pub async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
         self.token_counts_of(texts).await
     }
@@ -520,7 +457,6 @@ impl TextEmbedder {
             .collect()
     }
 
-    /// Embed passages: the passage prefix is applied.
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let inputs = texts
             .iter()
@@ -532,7 +468,6 @@ impl TextEmbedder {
         self.embed_texts(inputs).await
     }
 
-    /// Embed a search query: the query prefix is applied.
     pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let input = match &self.query_prefix {
             Some(prefix) => format!("{prefix}{text}"),
@@ -545,7 +480,6 @@ impl TextEmbedder {
             .ok_or_else(|| InlError::Inference("empty response".to_string()))
     }
 
-    /// Embed `texts` exactly as given (no prefixes applied).
     async fn embed_texts(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -607,7 +541,6 @@ impl DenseEngine for TextEmbedder {
     async fn load(&self) -> Result<EngineInfo> {
         self.deadline.ensure_healthy("native embedding")?;
         let loaded = self.model().await?;
-        // The tokenizer guards the context per request; load it up front too.
         self.tokenizer().await?;
         Ok(EngineInfo {
             model_id: self.model_id.clone(),
@@ -637,7 +570,6 @@ impl DenseEngine for TextEmbedder {
     }
 }
 
-/// One of `eager`, `tiled` or `fused`, the vocabulary [`EngineInfo`] uses.
 fn backend_name(backend: AttentionBackend) -> &'static str {
     match backend {
         AttentionBackend::Eager => "eager",
@@ -646,13 +578,6 @@ fn backend_name(backend: AttentionBackend) -> &'static str {
     }
 }
 
-/// Run `embed_batch` over each planned batch on the blocking pool, each
-/// forward pass under its own `batch_timeout` so a stuck kernel surfaces as
-/// [`InlError::Timeout`] instead of hanging the caller.
-///
-/// `gate` admits one forward pass at a time. Callers queue on it *before*
-/// the deadline starts, so a pass only times out on its own runtime, not
-/// while another caller (e.g. a concurrent server request) holds the model.
 #[cfg(test)]
 async fn embed_in_batches<F>(
     deadline: &BatchDeadline,
@@ -787,9 +712,6 @@ fn plan_sorted_batches(
     batches
 }
 
-/// Split `texts` into consecutive batches of at most `batch_size` inputs whose
-/// attention scratch stays within `budget_bytes` and whose padded token count
-/// stays within `max_batch_tokens`.
 #[cfg(test)]
 fn plan_batches(
     texts: &[String],
@@ -830,8 +752,6 @@ fn plan_batches(
     batches
 }
 
-/// Deadline for one forward pass: `per_batch_timeout_seconds`, else
-/// `timeout_seconds`.
 fn batch_timeout(options: &TextOptions) -> Result<Duration> {
     let seconds = options
         .per_batch_timeout_seconds
@@ -844,35 +764,13 @@ fn batch_timeout(options: &TextOptions) -> Result<Duration> {
     Ok(Duration::from_secs(seconds))
 }
 
-/// Largest padded-token cap the free-memory derivation may pick on CUDA.
-///
-/// Measured on an RTX PRO 6000 Blackwell, Qwen3-Embedding bf16, 256-1024
-/// passages (docs/DEVICES.md): throughput is flat from ~1.2k padded tokens
-/// (51.8-52.2 chunks/s at 8192, 51.4-51.9 at the ~180k tokens the derivation
-/// chose before this cap; 576-596 vs 577-584 on 40-word passages) while the
-/// peak grows with the cap (2.2 GB at 8192, 5.6 GB at the old derived cap).
 pub(crate) const CUDA_MAX_BATCH_TOKENS: usize = 8192;
 
-/// The cap the device's free memory allows: one padded token is budgeted at
-/// 64 KiB of activations (the residual stream plus the MLP intermediates of a
-/// few-thousand-wide model), a pass never claims more than an eighth of what
-/// is free, never fewer than [`DEFAULT_MAX_BATCH_TOKENS`] and never more than
-/// [`CUDA_MAX_BATCH_TOKENS`].
 pub(crate) fn batch_tokens_for_free_memory(free_bytes: usize) -> usize {
     const BYTES_PER_PADDED_TOKEN: usize = 64 * 1024;
     (free_bytes / 8 / BYTES_PER_PADDED_TOKEN).clamp(DEFAULT_MAX_BATCH_TOKENS, CUDA_MAX_BATCH_TOKENS)
 }
 
-/// The padded-token cap a forward pass runs under: the caller's, unless the
-/// caller left it at [`DEFAULT_MAX_BATCH_TOKENS`], in which case the device's
-/// own memory decides ([`batch_tokens_for_free_memory`]).
-///
-/// 4096 was sized for a unified-memory GPU, where activations compete with the
-/// weights for the same RAM. A discrete GPU with tens of GB free can hold more,
-/// and a pass that holds more tokens amortizes the fixed cost of each kernel
-/// launch over more work, but only up to a point
-/// ([`CUDA_MAX_BATCH_TOKENS`]). CPU and Metal (unified memory, no free-memory
-/// reading) keep the crate default.
 pub(crate) fn effective_max_batch_tokens(configured: usize, device: &Device) -> usize {
     if configured != DEFAULT_MAX_BATCH_TOKENS {
         return configured;
@@ -883,9 +781,6 @@ pub(crate) fn effective_max_batch_tokens(configured: usize, device: &Device) -> 
     }
 }
 
-/// Validate a requested Matryoshka output dimension against the loaded model.
-/// Only EmbeddingGemma 2 supports it, only at its trained sizes, and never
-/// wider than what the model actually produces.
 fn resolve_output_dim(
     architecture: Architecture,
     model_dim: usize,
@@ -912,9 +807,6 @@ fn resolve_output_dim(
     Ok(Some(dim))
 }
 
-/// Truncate a unit-length vector to `dim` and re-normalize it to unit length,
-/// the Matryoshka operator: the leading dimensions of a normalized embedding
-/// approximate a lower-dimensional embedding once re-normalized.
 fn truncate_and_normalize(vector: &mut Vec<f32>, dim: usize) {
     vector.truncate(dim);
     let norm = vector.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -955,15 +847,6 @@ fn test_tokenizer() -> Tokenizer {
     .expect("build test tokenizer")
 }
 
-/// Weight/activation precision when the options do not name one: half
-/// precision for Qwen3 where it is a measured win: f16 on Metal (a third less
-/// footprint at no measurable retrieval cost) and bf16 on an Ampere-or-newer
-/// CUDA GPU (RTX PRO 6000, Ko-StrategyQA, 9251 passages through `inl serve`:
-/// 5.1x the throughput of f32, 1.3 GB less weights and 5.2x lower peak VRAM
-/// for nDCG@10 0.6491 against 0.6501). f32 elsewhere, where half-precision
-/// kernels are either slow (CPU, Turing) or missing (Pascal). EmbeddingGemma 2
-/// overflows float16 and is only validated in f32, so it runs in f32
-/// everywhere.
 fn default_dtype(device: &Device, architecture: Architecture) -> DType {
     if architecture != Architecture::Qwen3 {
         DType::F32
@@ -982,7 +865,6 @@ mod tests {
     use inl_core::attention::AttentionBackend;
     use std::path::{Path, PathBuf};
 
-    // Qwen3-Embedding-0.6B: 16 heads, f32.
     const QWEN3_F32_ROW: usize = 16 * 4;
 
     fn texts(lengths: &[usize]) -> Vec<String> {
@@ -1021,8 +903,6 @@ mod tests {
 
     #[test]
     fn max_length_inputs_stay_under_budget_and_below_metal_4gib_limit() {
-        // Reproduces the failing shape: 20 chunks that all pad to 2048 tokens
-        // (~5.4 GiB of attention scores in one batch before the fix).
         let inputs = texts(&[200_000; 20]);
         let batches = plan_batches(
             &inputs,
@@ -1106,8 +986,6 @@ mod tests {
 
     #[test]
     fn mid_length_chunks_are_capped_by_padded_token_budget_not_just_batch_size() {
-        // 64 chunks of ~1000 tokens fit the 1 GiB attention budget (64 MB per
-        // row of attention x 16 rows) yet are 64k padded tokens in one pass.
         let inputs = texts(&[1_000; 64]);
         let batches = plan_batches(
             &inputs,
@@ -1128,8 +1006,6 @@ mod tests {
 
     #[test]
     fn token_budget_is_checked_against_the_padded_longest_member() {
-        // One long text in a run of short ones raises the padded length of
-        // every row of its batch.
         let mut lengths = vec![40; 20];
         lengths[10] = 4_000;
         let inputs = texts(&lengths);
@@ -1162,8 +1038,6 @@ mod tests {
 
     #[test]
     fn fused_kernels_are_not_limited_by_the_attention_budget() {
-        // Four 2048-token inputs: eager attention scores are 256 MiB each, so a
-        // 256 MiB budget splits them one per batch; a fused kernel holds none.
         let inputs = texts(&[200_000; 4]);
         let plan = |backend| {
             plan_batches(
@@ -1198,7 +1072,6 @@ mod tests {
         let eager = plan(AttentionBackend::Eager);
         let tiled = plan(AttentionBackend::Tiled);
         assert!(eager.iter().all(|range| range.len() <= 4), "{eager:?}");
-        // 256 rows of 2048 keys per tile keep scratch at 2048 x 256 x 64 B = 32 MiB per input.
         assert!(tiled.iter().all(|range| range.len() <= 32), "{tiled:?}");
         assert!(tiled.len() < eager.len());
     }
@@ -1230,8 +1103,6 @@ mod tests {
 
     #[test]
     fn a_pass_never_claims_more_than_eight_thousand_padded_tokens_on_a_big_gpu() {
-        // 90 GB free used to derive a 176k-token cap: 5.6-12.9 GB peaks for no
-        // throughput past ~1.2k padded tokens (docs/DEVICES.md).
         assert_eq!(
             batch_tokens_for_free_memory(90 << 30),
             CUDA_MAX_BATCH_TOKENS
@@ -1244,7 +1115,6 @@ mod tests {
 
     #[test]
     fn a_small_gpu_keeps_the_crate_default_cap() {
-        // 1 GB free would derive 2048 tokens: never below the unified-memory default.
         assert_eq!(
             batch_tokens_for_free_memory(1 << 30),
             DEFAULT_MAX_BATCH_TOKENS
@@ -1267,7 +1137,6 @@ mod tests {
                 default_dtype(&cuda, Architecture::Qwen3),
                 if bf16 { DType::BF16 } else { DType::F32 }
             );
-            // EmbeddingGemma 2 is checked in f32 only: no half precision by default.
             assert_eq!(default_dtype(&cuda, Architecture::Gemma2), DType::F32);
         }
     }
@@ -1313,8 +1182,6 @@ mod tests {
 
     #[tokio::test]
     async fn output_dim_is_validated_against_the_model() {
-        // 128 is an allowed EmbeddingGemma 2 size, but the tiny checkpoint only
-        // produces 24 dimensions; asking for more must be a config error.
         let error = tiny_embedder(Some(128))
             .identity()
             .await
@@ -1323,7 +1190,6 @@ mod tests {
         assert!(error.contains("output_dim 128"), "{error}");
         assert!(error.contains("exceeds"), "{error}");
 
-        // Not one of EmbeddingGemma 2's trained sizes.
         let error = tiny_embedder(Some(96))
             .identity()
             .await
@@ -1355,7 +1221,6 @@ mod tests {
 
     #[test]
     fn truncation_renormalizes_to_unit_length() {
-        // [3, 4, 12] -> keep [3, 4] -> [0.6, 0.8].
         let mut vector = vec![3.0, 4.0, 12.0];
         truncate_and_normalize(&mut vector, 2);
         assert_eq!(vector.len(), 2);
@@ -1486,22 +1351,18 @@ mod deadline_tests {
     #[test]
     fn cpu_defaults_to_a_longer_deadline_unless_one_is_configured() {
         let configured = Duration::from_secs(60);
-        // CPU without per_batch_timeout_seconds: 900 s.
         assert_eq!(
             effective_batch_timeout(configured, false, true),
             Duration::from_secs(900)
         );
-        // A larger timeout_seconds is not shortened.
         assert_eq!(
             effective_batch_timeout(Duration::from_secs(1200), false, true),
             Duration::from_secs(1200)
         );
-        // An explicit per_batch_timeout_seconds wins, even when shorter.
         assert_eq!(
             effective_batch_timeout(Duration::from_secs(30), true, true),
             Duration::from_secs(30)
         );
-        // GPUs keep the configured value (60 s by default).
         assert_eq!(
             effective_batch_timeout(configured, false, false),
             Duration::from_secs(60)
@@ -1582,10 +1443,6 @@ mod deadline_tests {
         assert!(matches!(outcome, Err(InlError::Inference(_))));
     }
 
-    /// A server runs several requests at once against one model. Waiting
-    /// for another request's forward pass must not count against this
-    /// request's per-pass deadline, or a busy server would declare itself
-    /// wedged although every pass finished in time.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[allow(clippy::single_range_in_vec_init)]
     async fn waiting_for_another_callers_pass_does_not_count_against_the_deadline() {
@@ -1595,9 +1452,6 @@ mod deadline_tests {
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (queued_tx, queued_rx) = std::sync::mpsc::channel();
 
-        // First caller holds the model longer than the waiters' per-pass
-        // deadline, under its own generous budget so thread-spawn and timer
-        // jitter on a loaded 3-vCPU CI runner cannot trip the holder itself.
         let holder = {
             let deadline = Arc::clone(&deadline);
             let gate = Arc::clone(&gate);
@@ -1625,9 +1479,6 @@ mod deadline_tests {
 
         entered_rx.await.unwrap();
 
-        // Waiters queue behind the holder for 2.4s — exceeding their 2.0s
-        // per-pass budget — then run a no-sleep pass on the already-warm
-        // blocking thread with 2.0s of headroom.
         let mut waiters = Vec::new();
         for name in ["b", "c"] {
             let deadline = Arc::clone(&deadline);

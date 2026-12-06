@@ -1,13 +1,3 @@
-//! A large request must not leave the server holding memory it no longer uses.
-//!
-//! Tokenizing a multi-megabyte text allocates hundreds of bytes per token and
-//! frees all of it when the request ends. macOS's system allocator keeps the
-//! freed pages resident and takes more for the next large request, so the
-//! process footprint ratchets up with every one (Qwen3-Embedding-0.6B on
-//! Metal: four 14 MB texts one after another, 1.8 GB to 6.3 GB, never
-//! plateauing). This runs the real `inl` binary on the tiny checked-in model,
-//! on the CPU, so it needs neither a download nor a GPU. Run it with
-//! `--release`: unoptimized tokenizing makes it take over a minute.
 #![cfg(target_os = "macos")]
 
 use serde_json::{json, Value};
@@ -16,15 +6,9 @@ use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// A text of about 2 MB: a million tokens for the fixture's tokenizer, which
-/// allocates about 700 MiB while it runs.
 const WORDS_PER_TEXT: usize = 1_000_000;
 const ROUNDS: usize = 8;
-/// Requests to let the allocator settle before measuring growth.
 const WARMUP: usize = 3;
-/// What the footprint may still grow by over the remaining requests. A
-/// plateauing allocator moves by tens of MiB; the system allocator added about
-/// 135 MiB per request, 650 MiB over these five.
 const GROWTH_LIMIT_MIB: u64 = 250;
 
 struct Server {

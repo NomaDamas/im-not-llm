@@ -1,12 +1,3 @@
-//! Timing harness for the dense text embedders: embed `--count` synthetic
-//! passages of `--length` words and print chunks/s and tokens/s as JSON.
-//!
-//!     cargo run --release -p inl-text --example bench_text -- \
-//!         --device metal --dtype f16 --batch-size 64 --model Qwen/Qwen3-Embedding-0.6B
-//!
-//! Used for per-device optimization (gpu01, Windows); it measures, it does
-//! not assert.
-
 use inl_text::{DeviceSpec, DtypeSpec, TextEmbedder, TextOptions};
 use std::time::Instant;
 

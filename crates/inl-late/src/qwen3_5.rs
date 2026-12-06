@@ -1,24 +1,12 @@
-//! The Qwen3.5 text tower (`Qwen3_5TextModel` in `transformers`) on candle:
-//! hybrid gated-delta-net (linear attention) and gated full-attention layers.
-//!
-//! Only what an embedder needs: one forward pass over right-padded rows, no
-//! cache. Right padding keeps the real tokens exact in both layer kinds: the
-//! gated-delta rule and its convolution are causal, so trailing pad tokens
-//! never reach an earlier position, and full attention masks pad keys.
-
 use candle_core::{DType, Device, Module, Result, Tensor, D};
 use candle_nn::{Embedding, Linear, VarBuilder};
 use inl_core::{InlError, Result as InlResult};
 use serde::Deserialize;
 
-/// Additive mask for a key that must not be attended (finite, so a fully
-/// masked pad row stays finite).
 const MASK_VALUE: f64 = -1e4;
 
-/// Query rows per block of the tiled attention.
 const QUERY_TILE: usize = 256;
 
-/// Head sizes candle's Metal SDPA kernel is instantiated for.
 const SDPA_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 
 /// Largest f32 head size whose SDPA tile fits Metal's 32 KiB of threadgroup
@@ -26,7 +14,6 @@ const SDPA_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 /// created ("Failed to create pipeline"), and 512 is refused outright.
 const SDPA_MAX_F32_HEAD_DIM: usize = 128;
 
-/// Sequence block of the chunked gated-delta rule (the reference's `chunk_size`).
 const CHUNK: usize = 64;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -50,10 +37,8 @@ fn yes() -> bool {
     true
 }
 
-/// `model_type` of the checkpoint's `config.json`.
 pub const MODEL_TYPE: &str = "qwen3_5";
 
-/// `text_config` of a Qwen3.5 checkpoint.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub vocab_size: usize,
@@ -75,7 +60,6 @@ pub struct Config {
     pub attn_output_gate: bool,
     #[serde(default)]
     pub attention_bias: bool,
-    /// Late-interaction checkpoints run full attention bidirectionally.
     #[serde(default = "yes")]
     pub is_causal: bool,
     pub rope_parameters: RopeParameters,
@@ -88,8 +72,6 @@ struct Outer {
 }
 
 impl Config {
-    /// A `config.json` with a nested `text_config` (`qwen3_5`) or a flat
-    /// text config (`qwen3_5_text`).
     pub fn parse(bytes: &[u8]) -> InlResult<Self> {
         let config = serde_json::from_slice::<Outer>(bytes)
             .map(|outer| outer.text_config)
@@ -158,12 +140,9 @@ impl Config {
     }
 }
 
-/// How full attention computes scores; both compute the same function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionBackend {
-    /// candle's fused SDPA kernel (Metal); the score matrix never exists.
     Sdpa,
-    /// Matmul / mask / softmax / matmul over blocks of query rows.
     Tiled,
 }
 
@@ -185,7 +164,6 @@ impl AttentionBackend {
     }
 }
 
-/// Zero-centred RMSNorm: `x / rms(x) * (1 + w)`. `1 + w` is folded at load.
 struct RmsNorm {
     scale: Tensor,
     eps: f32,
@@ -238,10 +216,7 @@ impl Mlp {
     }
 }
 
-/// Per-row facts of one forward pass shared by every layer.
 pub struct Batch<'a> {
-    /// Additive key mask, `[B, 1, 1, T]` (bidirectional) or `[B, 1, T, T]`
-    /// (causal), in the model dtype.
     mask: Option<Tensor>,
     cos: Tensor,
     sin: Tensor,
@@ -284,8 +259,6 @@ impl FullAttention {
         })
     }
 
-    /// Rotary embedding on the first `rotary_dim` features of every head
-    /// (the half-split rotation of `rotate_half`); the rest pass through.
     fn rope(&self, x: &Tensor, batch: &Batch) -> Result<Tensor> {
         let rotated = candle_nn::rotary_emb::rope(
             &x.narrow(D::Minus1, 0, self.rotary_dim)?.contiguous()?,
@@ -359,8 +332,6 @@ fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
         .reshape((b, kv * n_rep, t, d))
 }
 
-/// Attention over blocks of query rows: scratch is bounded by
-/// `B x heads x QUERY_TILE x T`.
 fn grouped_tiled(
     q: &Tensor,
     k: &Tensor,
@@ -378,8 +349,6 @@ fn grouped_tiled(
     let mut start = 0;
     while start < t {
         let rows = QUERY_TILE.min(t - start);
-        // Fold query groups into GEMM rows. Keys/values stay at KV-head
-        // count instead of being copied once per query head.
         let query = q
             .narrow(2, start, rows)?
             .reshape((b, kv, n_rep * rows, d))?;
@@ -406,17 +375,13 @@ fn grouped_tiled(
     }
 }
 
-/// Gated DeltaNet: causal depthwise convolution, then the gated delta rule
-/// over the sequence, a gated RMSNorm and the output projection.
 struct GatedDeltaNet {
     in_proj_qkv: Linear,
     in_proj_z: Linear,
     in_proj_b: Linear,
     in_proj_a: Linear,
     out_proj: Linear,
-    /// Depthwise kernel, `[channels, kernel]`.
     conv: Tensor,
-    /// `-exp(A_log)` per value head, f32.
     neg_a: Tensor,
     dt_bias: Tensor,
     norm_weight: Tensor,
@@ -460,8 +425,6 @@ impl GatedDeltaNet {
         })
     }
 
-    /// `silu(conv1d(x))` with left zero padding, cut to the input length;
-    /// `x` is `[B, T, C]`.
     fn causal_conv(&self, xs: &Tensor) -> Result<Tensor> {
         let (_, t, channels) = xs.dims3()?;
         let kernel = self.conv.dim(1)?;
@@ -523,8 +486,6 @@ impl GatedDeltaNet {
             };
             chunk_gated_delta_rule(&q, &k, &v, &g, &beta, plan)?
         };
-        // Gated RMSNorm per value head: normalize in f32, scale in the model
-        // dtype, gate with silu(z) in f32.
         let dtype = xs.dtype();
         let z = self.in_proj_z.forward(xs)?.reshape((b, t, nv, dv))?;
         let core = core.to_dtype(dtype)?;
@@ -543,20 +504,16 @@ impl GatedDeltaNet {
     }
 }
 
-/// `log(1 + exp(x))`, stable for large `|x|`.
 fn softplus(x: &Tensor) -> Result<Tensor> {
     let tail = (x.abs()?.neg()?.exp()? + 1.0)?.log()?;
     x.relu()? + tail
 }
 
-/// `x / sqrt(sum(x^2) + 1e-6)` over the last dimension (the FLA l2norm).
 fn l2norm(x: &Tensor) -> Result<Tensor> {
     let norm = (x.sqr()?.sum_keepdim(D::Minus1)? + 1e-6)?.sqrt()?;
     x.broadcast_div(&norm)
 }
 
-/// Sequence-only tensors shared by all linear-attention layers of a forward.
-/// Short inputs use a smaller power-of-two chunk without changing the rule.
 struct DeltaPlan {
     size: usize,
     lower: Tensor,
@@ -598,17 +555,6 @@ impl DeltaPlan {
     }
 }
 
-/// The chunked gated delta rule of the reference
-/// (`torch_chunk_gated_delta_rule`, no initial state), in f32.
-///
-/// `q, k: [B, T, H, dk]`, `v: [B, T, H, dv]`, `g, beta: [B, T, H]` (f32).
-/// Returns `[B, T, H, dv]` in f32.
-///
-/// Within a chunk the reference solves the unit lower-triangular system
-/// `(I + A) X = Y` with `solve_triangular`; here `(I + A)^-1` is built by
-/// block doubling (invert the diagonal blocks, then join pairs with
-/// `-X22 L21 X11`), which is the same back substitution, done for every chunk
-/// at once with batched matmuls.
 fn chunk_gated_delta_rule(
     q: &Tensor,
     k: &Tensor,
@@ -648,15 +594,12 @@ fn chunk_gated_delta_rule(
     let beta = beta.unsqueeze(D::Minus1)?;
     let v_beta = v.broadcast_mul(&beta)?;
     let k_beta = k.broadcast_mul(&beta)?;
-    // Batch and heads share one leading dimension: `[B * H, chunks, C, d]`.
     let n = b * h;
     let blocks = |x: Tensor, d: usize| x.reshape((n, chunks, c, d));
     let q = blocks(q, dk)?;
     let k = blocks(k, dk)?;
     let k_beta = blocks(k_beta, dk)?;
     let v_beta = blocks(v_beta, dv)?;
-    // Flatten the leading dimensions: one GEMM with shared prefix weights,
-    // not a broadcasted copy of the triangular matrix for every head/chunk.
     let cum = g
         .reshape((n * chunks, c))?
         .matmul(&plan.lower.t()?)?
@@ -735,9 +678,6 @@ fn chunk_gated_delta_rule(
         .contiguous()
 }
 
-/// `(I + A)^-1` for strictly lower-triangular `A: [N, S, S]` (`S` a power of
-/// two), by doubling the inverted diagonal blocks:
-/// `[[X11, 0], [L21, X22]]^-1 = [[X11^-1, 0], [-X22^-1 L21 X11^-1, X22^-1]]`.
 fn unit_lower_inverse(a: &Tensor, plan: &DeltaPlan) -> Result<Tensor> {
     if let Some(kernels) = &plan.metal {
         return crate::metal::unit_lower_inverse(a, plan.size, kernels);
@@ -745,13 +685,10 @@ fn unit_lower_inverse(a: &Tensor, plan: &DeltaPlan) -> Result<Tensor> {
     let (n, s, _) = a.dims3()?;
     let device = a.device();
     let flat = a.reshape((n, s * s))?;
-    // Inverted diagonal blocks of size `width`: `[N, S / width, width, width]`.
     let mut inverse = Tensor::ones((n, s, 1, 1), DType::F32, device)?;
     let mut width = 1;
     for indices in &plan.inverse_indices {
         let pairs = s / (2 * width);
-        // Gather only the below-diagonal blocks, rather than transposing
-        // every element of the entire system at each doubling level.
         let l21 = flat
             .index_select(indices, 1)?
             .reshape((n, pairs, width, width))?;
@@ -797,12 +734,10 @@ impl Layer {
     }
 }
 
-/// The text tower up to its final norm (`last_hidden_state`).
 pub struct Qwen35Text {
     embed: Embedding,
     layers: Vec<Layer>,
     norm: RmsNorm,
-    /// Rotary tables, `[positions, rotary_dim / 2]`, model dtype.
     cos: Tensor,
     sin: Tensor,
     causal: bool,
@@ -814,8 +749,6 @@ pub struct Qwen35Text {
 }
 
 impl Qwen35Text {
-    /// `vb` sits at the text model's root (`embed_tokens`, `layers`, `norm`).
-    /// `positions` bounds the rotary table.
     pub fn load(cfg: &Config, vb: VarBuilder, positions: usize) -> Result<Self> {
         let device = vb.device().clone();
         let dtype = vb.dtype();
@@ -888,8 +821,6 @@ impl Qwen35Text {
         self.backend
     }
 
-    /// `last_hidden_state` for right-padded `ids: [B, T]` whose rows hold
-    /// `lengths` real tokens.
     pub fn forward(&self, ids: &Tensor, lengths: &[usize]) -> Result<Tensor> {
         let (_, t) = ids.dims2()?;
         let batch = Batch {
@@ -909,8 +840,6 @@ impl Qwen35Text {
         self.norm.forward(&xs)
     }
 
-    /// Additive mask over keys past each row's length, plus the future when
-    /// the checkpoint is causal.
     fn mask(&self, lengths: &[usize], t: usize) -> Result<Tensor> {
         let keys = Tensor::arange(0u32, t as u32, &self.device)?.reshape((1, 1, 1, t))?;
         let limits = Tensor::from_vec(
@@ -934,9 +863,6 @@ impl Qwen35Text {
     }
 }
 
-/// `cos` / `sin` of `position * inv_freq`, computed in f32 as the reference
-/// does. Text inputs give all three M-RoPE axes the same position, so the
-/// interleaved sections collapse to plain partial RoPE.
 fn rotary_tables(
     cfg: &Config,
     positions: usize,
@@ -970,10 +896,7 @@ mod tests {
             .collect()
     }
 
-    /// The per-token recurrence of the reference
-    /// (`torch_recurrent_gated_delta_rule`), the definition the chunked form
-    /// must reproduce.
-    #[allow(clippy::too_many_arguments)] // the reference's own signature
+    #[allow(clippy::too_many_arguments)]
     fn recurrent(
         q: &[f32],
         k: &[f32],
@@ -1128,7 +1051,6 @@ mod tests {
         let q = pseudo(t * dk, 1);
         let k = pseudo(t * dk, 2);
         let v = pseudo(t * dv, 3);
-        // Decays in (-0.3, 0]; betas in (0, 1).
         let g: Vec<f32> = pseudo(t, 4).iter().map(|x| -0.3 * (x + 0.5)).collect();
         let beta: Vec<f32> = pseudo(t, 5).iter().map(|x| x + 0.5).collect();
         let tensor = |data: &[f32], shape: &[usize]| {

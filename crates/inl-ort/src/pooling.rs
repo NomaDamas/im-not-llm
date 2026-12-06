@@ -1,22 +1,13 @@
-//! The host side of the ONNX graph: batch inputs in, SPLADE vectors out.
-//!
-//! The graph returns the per-term max over speaking positions of the decoder
-//! logits (`[batch, vocab]`, bias included). Everything after that max is
-//! monotone, so it runs here exactly as `inl-sparse` runs it: `ln(1 + relu(x -
-//! shift))`, the vocabulary mask, then a max fold onto canonical terms.
-
 use inl_core::{InlError, Result};
 use inl_sparse::modernbert::SpladePooling;
 use inl_sparse::SparseVector;
 
-/// Right-padded `[batch, seq]` graph inputs, row-major.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphInputs {
     pub batch: usize,
     pub seq: usize,
     pub input_ids: Vec<i64>,
     pub attention_mask: Vec<i64>,
-    /// 1 where a position may speak: a real token that is not a prefix marker.
     pub pool_mask: Vec<i64>,
 }
 
@@ -46,7 +37,6 @@ pub fn build_inputs(rows: &[Vec<u32>], pad_id: u32, prefix_token_ids: &[u32]) ->
     inputs
 }
 
-/// One row of graph output to a sparse vector.
 pub fn pool_max_logits(max_logits: &[f32], pooling: &SpladePooling) -> Result<SparseVector> {
     if max_logits.iter().any(|logit| logit.is_nan()) {
         return Err(InlError::Inference(
@@ -86,8 +76,6 @@ pub fn pool_max_logits(max_logits: &[f32], pooling: &SpladePooling) -> Result<Sp
     ))
 }
 
-/// Put length-sorted results back in input order: `order[position]` is the
-/// input that sat at `position` in the sorted run.
 pub fn restore_order<T>(order: &[usize], sorted: Vec<T>) -> Result<Vec<T>> {
     if order.len() != sorted.len() {
         return Err(InlError::Inference(format!(

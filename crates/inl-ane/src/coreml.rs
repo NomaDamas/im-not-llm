@@ -1,10 +1,3 @@
-//! Core ML calls: compiling a package and running one function of it on the
-//! Neural Engine (`MLComputeUnits.cpuAndNeuralEngine`; the GPU is never used).
-//!
-//! A [`Function`] owns page-aligned fp16 input buffers and the `MLMultiArray`s
-//! wrapping them (no copy on our side), so the steady state of a call is:
-//! fill the buffers, predict, read the output.
-
 use crate::package::FunctionSpec;
 use half::f16;
 use inl_core::{InlError, Result};
@@ -28,8 +21,6 @@ fn file_url(path: &Path) -> Retained<NSURL> {
     NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
 }
 
-/// Compile an `.mlpackage` for this Mac; returns the `.mlmodelc` Core ML
-/// wrote into a temporary directory (the caller moves it).
 pub(crate) fn compile(mlpackage: &Path) -> Result<PathBuf> {
     autoreleasepool(|_| {
         let url = file_url(mlpackage);
@@ -44,7 +35,6 @@ pub(crate) fn compile(mlpackage: &Path) -> Result<PathBuf> {
     })
 }
 
-/// Page-aligned fp16 storage that Core ML reads in place.
 struct Buffer {
     ptr: NonNull<f16>,
     len: usize,
@@ -95,14 +85,11 @@ fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     strides
 }
 
-/// One function of a compiled package, loaded for the Neural Engine, with its
-/// inputs bound to owned buffers.
 pub(crate) struct Function {
     // Dropped before the buffers the arrays point into.
     model: Retained<MLModel>,
     provider: Retained<MLDictionaryFeatureProvider>,
     output: Retained<NSString>,
-    /// Expected output tensor shape: `[rows, width]` or `[1, rows, width]`.
     output_shape: Vec<usize>,
     rows: usize,
     width: usize,
@@ -190,7 +177,6 @@ impl Function {
         })
     }
 
-    /// The buffer of input `name`.
     pub(crate) fn input(&mut self, name: &str) -> &mut [f16] {
         let index = self
             .names
@@ -200,14 +186,10 @@ impl Function {
         self.buffers[index].as_mut_slice()
     }
 
-    /// Run the function on the current inputs; `out` receives the output
-    /// row-major as f32.
     pub(crate) fn predict(&mut self, out: &mut Vec<f32>) -> Result<()> {
         self.predict_with(out, |value| value)
     }
 
-    /// Run the function on the current inputs; `out` receives the output
-    /// row-major as fp16 (exact when the Core ML output is already fp16).
     pub(crate) fn predict_f16(&mut self, out: &mut Vec<f16>) -> Result<()> {
         self.predict_with(out, f16::from_f32)
     }
@@ -237,8 +219,6 @@ impl Function {
                     self.output_shape
                 )));
             }
-            // For `[1, rows, width]` the leading batch index is always 0, so
-            // row/column strides are the trailing two entries.
             let (row_stride, col_stride) = match strides.as_slice() {
                 [r, c] | [_, r, c] => (*r, *c),
                 other => {

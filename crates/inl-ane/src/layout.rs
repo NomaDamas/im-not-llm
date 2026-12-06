@@ -1,68 +1,37 @@
-//! The host side of a package's function contract: which functions exist,
-//! how texts are packed into one call, and the masks and pooling matrices that
-//! go with a packing. Pure Rust, no Core ML, so every rule here is unit tested.
-//!
-//! A packed call places texts back to back from row 0 of an `S`-row function.
-//! Attention never crosses texts (the bias inputs block it) and RoPE is
-//! relative, so a text gets the same embedding packed as alone.
-
 use half::f16;
 
-/// The additive bias of a blocked (query, key) pair.
 pub(crate) const BLOCKED: f16 = f16::from_f32_const(-10_000.0);
 const OPEN: f16 = f16::ZERO;
 
-/// EmbeddingGemma 2's sliding window, also the block and halo of the
-/// windowed functions.
 pub(crate) const WINDOW: usize = 512;
-/// Key columns of one `band_bias` row: a 512-row block and a 512-row halo on
-/// each side.
 pub(crate) const BAND_COLUMNS: usize = 3 * WINDOW;
 /// Pool weight of a long (winl) call: 2^-10 on every token row instead of 1/n,
 /// which underflows fp16 inside the graph; the scale cancels in the L2 norm.
 const LONG_POOL: f16 = f16::from_f32_const(0.000_976_562_5);
-/// KURE-Sparse-nano's sliding window reaches this many rows on each side
-/// (`local_attention / 2`).
 const SPLADE_HALF_WINDOW: usize = 64;
-/// Rows per block of a SPLADE function's `block_max` output; texts start on a
-/// block boundary so a block never mixes two texts.
 pub(crate) const SPLADE_BLOCK: usize = 8;
 
-/// The architectures a package can hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
-    /// `google/embeddinggemma-2`: bidirectional, mean pooling.
     Gemma2,
-    /// `Qwen/Qwen3-Embedding-0.6B`: causal, last-token pooling.
     Qwen3,
-    /// `nlpai-lab/KURE-Sparse-nano`: ModernBERT masked LM, SPLADE max pooling
-    /// (learned-sparse, not dense).
     ModernBertSplade,
 }
 
-/// How a function attends and pools; decides its inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
-    /// `embed_S`: full attention, `global_bias` + `local_bias`, mean pool.
     Bucket,
-    /// `winp{S}_b512`: windowed packing, `band_bias` + `global_bias`, mean pool.
     Winp,
-    /// `winl{S}_b512`: one long text, `band_bias` + `key_bias`, 2^-10 pool.
     Winl,
-    /// `embed_S`: causal attention, `causal_bias`, last-token pool.
     Causal,
-    /// `splade_S`: `global_bias` + `local_bias`, a `keep` row mask, block max
-    /// of the shifted vocabulary logits.
     Splade,
 }
 
 impl Family {
-    /// True for a learned-sparse (SPLADE) family, false for a dense one.
     pub fn is_sparse(self) -> bool {
         self == Self::ModernBertSplade
     }
 
-    /// The Core ML package (`<name>.mlpackage`) holding the text functions.
     pub(crate) fn package_name(self) -> &'static str {
         match self {
             Self::Gemma2 => "EmbeddingGemma2Text",
@@ -77,7 +46,6 @@ impl Family {
             .find(|family| family.package_name() == name)
     }
 
-    /// Rows a text's offset in a call is a multiple of.
     pub(crate) fn alignment(self) -> usize {
         match self {
             Self::ModernBertSplade => SPLADE_BLOCK,
@@ -85,8 +53,6 @@ impl Family {
         }
     }
 
-    /// Texts one `length`-row call holds: the pool rows of a dense function;
-    /// a SPLADE function has no pool rows, only its blocks bound it.
     pub(crate) fn max_texts(self, length: usize) -> usize {
         match self {
             Self::ModernBertSplade => length / SPLADE_BLOCK,
@@ -94,7 +60,6 @@ impl Family {
         }
     }
 
-    /// Packing lengths, ascending: every call of up to this many rows.
     pub(crate) fn packing_lengths(self) -> &'static [usize] {
         match self {
             Self::Gemma2 => &[64, 128, 256, 512, 768, 1024, 1280, 1536, 2048],
@@ -102,7 +67,6 @@ impl Family {
         }
     }
 
-    /// Single-text lengths beyond the packing ones, ascending.
     pub(crate) fn long_lengths(self) -> &'static [usize] {
         match self {
             Self::Gemma2 => &[3072, 4096, 6144, 8192],
@@ -110,11 +74,8 @@ impl Family {
         }
     }
 
-    /// Measured latency of one call per packing length (only the ratios
-    /// matter to the planner).
     fn cost(self, length: usize) -> f64 {
         let table: &[(usize, f64)] = match self {
-            // ANEEmbed `bench --buckets`, Apple M5 Ultra.
             Self::Gemma2 => &[
                 (64, 3.16),
                 (128, 5.19),
@@ -126,7 +87,6 @@ impl Family {
                 (1536, 114.53),
                 (2048, 170.34),
             ],
-            // `scripts/ane` packages, `MLModel.predict` per function, M4 Max.
             Self::Qwen3 => &[
                 (64, 8.7),
                 (128, 12.1),
@@ -137,7 +97,6 @@ impl Family {
                 (1536, 464.6),
                 (2048, 1659.4),
             ],
-            // `scripts/ane` package, `MLModel.predict` per function, M4 Max.
             Self::ModernBertSplade => &[
                 (64, 3.9),
                 (128, 5.7),
@@ -155,10 +114,8 @@ impl Family {
             .map_or(length as f64, |(_, cost)| *cost)
     }
 
-    /// Scale applied to a token-table row before the fp16 cast.
     pub(crate) fn row_scale(self) -> f32 {
         match self {
-            // Gemma multiplies the embedding by sqrt(hidden) = sqrt(512).
             Self::Gemma2 => (512f32).sqrt(),
             Self::Qwen3 | Self::ModernBertSplade => 1.0,
         }
@@ -183,7 +140,6 @@ impl Family {
         }
     }
 
-    /// The input names of a function, in the package's order.
     pub(crate) fn input_names(self, length: usize) -> &'static [&'static str] {
         match self.kind(length) {
             Kind::Bucket => &["inputs_embeds", "global_bias", "local_bias", "pool"],
@@ -194,8 +150,6 @@ impl Family {
         }
     }
 
-    /// The function lengths a context of `max_length` tokens needs: every
-    /// packing length, then the long lengths up to the one that holds it.
     pub(crate) fn lengths_for(self, max_length: usize) -> Vec<usize> {
         let mut lengths = self.packing_lengths().to_vec();
         let packed_max = *lengths.last().expect("a family has packing lengths");
@@ -211,8 +165,6 @@ impl Family {
     }
 }
 
-/// The distinct function lengths `calls` use, ascending. A function that no call
-/// of a request uses never has to be loaded for it.
 pub(crate) fn used_lengths(calls: &[Call]) -> Vec<usize> {
     let mut lengths: Vec<usize> = calls.iter().map(|call| call.length).collect();
     lengths.sort_unstable();
@@ -220,41 +172,23 @@ pub(crate) fn used_lengths(calls: &[Call]) -> Vec<usize> {
     lengths
 }
 
-/// Texts one call of an `S`-row packing function holds.
 pub(crate) fn slots(length: usize) -> usize {
     (length / 32).max(8)
 }
 
-/// One text in a call: rows `offset..offset + len`, pool row = its index in
-/// the call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Segment {
-    /// Index of the text in the caller's list.
     pub item: usize,
     pub offset: usize,
     pub len: usize,
 }
 
-/// One function call: a length and the texts packed into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Call {
     pub length: usize,
     pub segments: Vec<Segment>,
 }
 
-/// Calls covering every text exactly once, packing texts of up to the largest
-/// packing length; a longer text gets a call of the smallest long length that
-/// holds it.
-///
-/// For every packing length C the packing texts go first-fit-decreasing into
-/// bins of C rows and C's slot count, each bin shrinks to the smallest length
-/// that holds it, and the cheapest C (by [`Family::cost`]) wins: small C means
-/// many cheap calls, large C fewer expensive ones.
-///
-/// A text takes its count rounded up to [`Family::alignment`] rows, so every
-/// offset is a multiple of it; the segment's `len` stays the count.
-///
-/// Every count must be at least 1 and at most the largest available length.
 pub(crate) fn plan(family: Family, lengths: &[usize], counts: &[usize]) -> Vec<Call> {
     let rows: Vec<usize> = counts
         .iter()
@@ -305,8 +239,6 @@ pub(crate) fn plan(family: Family, lengths: &[usize], counts: &[usize]) -> Vec<C
     calls
 }
 
-/// First-fit-decreasing bins of `capacity` rows; a text takes `rows[item]`
-/// rows and keeps `counts[item]` as its length.
 fn pack(
     family: Family,
     order: &[usize],
@@ -367,27 +299,19 @@ fn pack(
         .collect()
 }
 
-/// Which keys a query row of a text may attend to.
 #[derive(Clone, Copy)]
 enum Mask {
-    /// Every row of the same text.
     Full,
-    /// Rows of the same text at most this far away.
     Window(usize),
-    /// Rows of the same text up to the query row itself.
     Causal,
 }
 
-/// The text a row belongs to, given segments ordered by offset.
 fn segment_of(segments: &[Segment], row: usize) -> Option<&Segment> {
     segments
         .iter()
         .find(|segment| row >= segment.offset && row < segment.offset + segment.len)
 }
 
-/// `[S, S]` bias: 0 where query and key are in the same text (and within the
-/// mask), else [`BLOCKED`]; a padding row attends to itself only, so no row is
-/// fully masked.
 fn square_bias(segments: &[Segment], length: usize, mask: Mask, out: &mut [f16]) {
     debug_assert_eq!(out.len(), length * length);
     for (row, target) in out.chunks_exact_mut(length).enumerate() {
@@ -410,14 +334,10 @@ fn square_bias(segments: &[Segment], length: usize, mask: Mask, out: &mut [f16])
     }
 }
 
-/// `[S, 1536]` band bias of the windowed functions: row `r`, column `c` is
-/// query `r` against key `(r / 512) * 512 - 512 + c`, open when both are in the
-/// same text within the sliding window, or the key is the row itself.
 fn band_bias(segments: &[Segment], length: usize, out: &mut [f16]) {
     debug_assert_eq!(out.len(), length * BAND_COLUMNS);
     for (row, target) in out.chunks_exact_mut(BAND_COLUMNS).enumerate() {
         target.fill(BLOCKED);
-        // Column of key k for this row: k - first_key, first_key = block start - halo.
         let first_key = (row / WINDOW) * WINDOW;
         let column = |key: usize| key + WINDOW - first_key;
         match segment_of(segments, row) {
@@ -431,8 +351,6 @@ fn band_bias(segments: &[Segment], length: usize, out: &mut [f16]) {
     }
 }
 
-/// `[K, S]` pooling matrix: row k = 1/n_k over text k's rows (mean pooling),
-/// unused rows 0.
 fn mean_pool(segments: &[Segment], length: usize, out: &mut [f16]) {
     out.fill(f16::ZERO);
     for (slot, segment) in segments.iter().enumerate() {
@@ -442,8 +360,6 @@ fn mean_pool(segments: &[Segment], length: usize, out: &mut [f16]) {
     }
 }
 
-/// `[K, S]` pooling matrix: row k = 1 at text k's last row (last-token
-/// pooling), unused rows 0.
 fn last_pool(segments: &[Segment], length: usize, out: &mut [f16]) {
     out.fill(f16::ZERO);
     for (slot, segment) in segments.iter().enumerate() {
@@ -451,10 +367,6 @@ fn last_pool(segments: &[Segment], length: usize, out: &mut [f16]) {
     }
 }
 
-/// `[S, 1]` row mask of a SPLADE function: 1 on a text's rows whose token is
-/// not a prefix marker (`[Q]` / `[D]` are attended but never pooled), 0 on
-/// prefix, alignment and padding rows. `ids[segment.item]` are the text's
-/// tokens.
 pub(crate) fn fill_keep(segments: &[Segment], ids: &[Vec<u32>], prefix: &[u32], out: &mut [f16]) {
     out.fill(f16::ZERO);
     for segment in segments {
@@ -471,9 +383,6 @@ pub(crate) fn fill_keep(segments: &[Segment], ids: &[Vec<u32>], prefix: &[u32], 
     }
 }
 
-/// Fill input `name` of a `length`-row function of `family` for `segments`
-/// (all but `inputs_embeds`, which comes from the token table, and `keep`,
-/// which comes from the token ids through [`fill_keep`]).
 pub(crate) fn fill_input(
     family: Family,
     length: usize,
@@ -551,7 +460,6 @@ mod tests {
                 offset += segment.len;
                 seen[segment.item] += 1;
             }
-            // The call is the smallest length that holds it.
             let smaller = lengths.iter().copied().filter(|&l| l < call.length);
             for length in smaller {
                 let fits = used <= length
@@ -634,7 +542,7 @@ mod tests {
             for column in 0..BAND_COLUMNS {
                 let key = (row / WINDOW * WINDOW + column).checked_sub(WINDOW);
                 let Some(key) = key.filter(|&key| key < length) else {
-                    continue; // never read by the graph
+                    continue;
                 };
                 assert_eq!(
                     open(band[row * BAND_COLUMNS + column]),
@@ -743,8 +651,6 @@ mod tests {
 
     #[test]
     fn qwen3_keeps_short_texts_out_of_its_slowest_function() {
-        // Per token, 2048 rows run 8.5x slower than 128 on the Neural
-        // Engine, so packing 300-token passages into big calls wastes time.
         let family = Family::Qwen3;
         let counts = vec![300; 64];
         let calls = plan(family, &family.lengths_for(2048), &counts);
@@ -757,8 +663,6 @@ mod tests {
 
     #[test]
     fn splade_texts_start_on_block_boundaries_and_never_share_a_block() {
-        // The graph max-reduces 8-row blocks; a block that held the end of one
-        // text and the start of the next would leak terms between them.
         let family = Family::ModernBertSplade;
         let lengths = family.lengths_for(2048);
         let counts: Vec<usize> = (0..200).map(|i| 1 + (i * 37 + i * i * 11) % 2048).collect();
@@ -776,8 +680,6 @@ mod tests {
             assert!(end <= call.length, "{call:?}");
         }
         assert!(seen.iter().all(|&n| n == 1));
-        // 32 queries of 5 tokens take 8 rows each: two 128-row calls of 16
-        // texts, more than a dense function's 8 pool rows.
         let calls = plan(family, &lengths, &[5; 32]);
         assert_eq!(calls.len(), 2, "{calls:?}");
         assert!(calls
@@ -831,18 +733,12 @@ mod tests {
 mod lazy_tests {
     use super::*;
 
-    /// The functions a request touches are exactly the call lengths of its plan,
-    /// so a loader that creates a function on first use needs no others.
     #[test]
     fn lengths_used_are_the_distinct_call_lengths_of_the_plan() {
         let family = Family::ModernBertSplade;
         let lengths = family.lengths_for(2048);
-        // One short query is one call of the smallest function: the other seven
-        // of SPLADE's eight are never needed for it.
         let calls = plan(family, &lengths, &[9]);
         assert_eq!(used_lengths(&calls), vec![lengths[0]]);
-        // Every used length is a loaded length, ascending and distinct, and
-        // every call's length is among them.
         let counts = [9, 40, 200, 700, 1500, 9, 40];
         let calls = plan(family, &lengths, &counts);
         let used = used_lengths(&calls);
@@ -852,8 +748,6 @@ mod lazy_tests {
             "{used:?}"
         );
         assert!(calls.iter().all(|call| used.contains(&call.length)));
-        // The planner may pack a short text into a long call, so what matters is
-        // that the set is the plan's, not the whole table.
         let tiny = used_lengths(&plan(family, &lengths, &[3, 5, 7]));
         assert_eq!(tiny.len(), 1, "{tiny:?}");
         assert!(tiny.len() < lengths.len());

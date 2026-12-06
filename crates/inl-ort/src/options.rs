@@ -1,17 +1,11 @@
-//! Settings for the ONNX Runtime sparse encoder and the rules that turn them
-//! into an execution plan (which provider, which precision files to try).
-
 use inl_core::{InlError, Result};
 use inl_sparse::native::{
     DEFAULT_MAX_LENGTH, DEFAULT_MODEL_ID, DEFAULT_PASSAGE_PREFIX, DEFAULT_QUERY_PREFIX,
 };
 use std::path::PathBuf;
 
-/// Where the graph runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrtDevice {
-    /// CUDA when available (servers / NVIDIA workstations), else DirectML
-    /// (Windows WDDM AMD / Intel / NVIDIA GPUs), else CPU.
     #[default]
     Auto,
     Cuda,
@@ -33,10 +27,8 @@ impl OrtDevice {
     }
 }
 
-/// Which exported graph to load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrtPrecision {
-    /// FP16 on GPU (CUDA / DirectML), FP32 (then FP16) on CPU. Never selects INT8 automatically.
     #[default]
     Auto,
     Fp16,
@@ -59,7 +51,6 @@ impl OrtPrecision {
         }
     }
 
-    /// File name of the exported graph; `Auto` has none of its own.
     pub fn file_name(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
@@ -70,7 +61,6 @@ impl OrtPrecision {
         }
     }
 
-    /// `EngineInfo::dtype` spelling.
     pub fn dtype_name(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -82,15 +72,11 @@ impl OrtPrecision {
     }
 }
 
-/// Settings for [`crate::OrtSparseEncoder`]; `id` is a Hugging Face repo id or
-/// a directory holding the files `scripts/ort/export_modernbert_splade_onnx.py`
-/// wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrtSparseOptions {
     pub id: String,
     pub device: OrtDevice,
     pub precision: OrtPrecision,
-    /// ONNX Runtime intra-op threads on the CPU; `None` lets it choose.
     pub intra_threads: Option<usize>,
     pub batch_size: usize,
     pub max_batch_tokens: usize,
@@ -100,8 +86,6 @@ pub struct OrtSparseOptions {
     pub passage_prefix: Option<String>,
 }
 
-/// Smaller than Candle's 4096 default so `[batch, seq, vocab]` MLM logits stay
-/// bounded on 8–16 GB machines without hurting throughput.
 pub const DEFAULT_ORT_MAX_BATCH_TOKENS: usize = 1024;
 
 impl Default for OrtSparseOptions {
@@ -162,7 +146,6 @@ impl OrtSparseOptions {
         self
     }
 
-    /// Reject settings that cannot work, before anything is loaded.
     pub fn validate(&self) -> Result<()> {
         if self.id.trim().is_empty() {
             return Err(InlError::Config(
@@ -188,7 +171,6 @@ impl OrtSparseOptions {
     }
 }
 
-/// The execution provider a session is built on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
     Cuda,
@@ -210,27 +192,20 @@ impl Provider {
     }
 }
 
-/// Which GPU execution providers this build and host report as available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProviderAvailability {
     pub cuda: bool,
     pub directml: bool,
 }
 
-/// What [`plan_with_availability`] decided: the provider chain (best first)
-/// and the graphs to try, best first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionPlan {
     pub provider: Provider,
-    /// Ordered providers to attempt at session build time (always starts with
-    /// `provider` and ends with `Provider::Cpu`).
     pub providers: Vec<Provider>,
     pub precisions: Vec<OrtPrecision>,
-    /// Why the provider is not the one asked for, when it is not.
     pub fallback: Option<String>,
 }
 
-/// Backwards-compatible wrapper for DirectML-only probing.
 pub fn plan(
     device: OrtDevice,
     precision: OrtPrecision,
@@ -246,13 +221,6 @@ pub fn plan(
     )
 }
 
-/// Resolve `device` / `precision` against what the machine offers, serving both
-/// consumer Windows desktops (DirectML on WDDM AMD/Intel/NVIDIA GPUs) and
-/// Linux/Windows servers (CUDA on NVIDIA GPUs, with fallback to DirectML/CPU).
-///
-/// `Auto` never selects INT8 because dynamic INT8 quantization suffers severe
-/// accuracy degradation on non-VNNI AVX2 CPUs (`vpmaddubsw` saturation) and
-/// inconsistent speed across hardware. Explicit `int8` remains CPU-only.
 pub fn plan_with_availability(
     device: OrtDevice,
     precision: OrtPrecision,

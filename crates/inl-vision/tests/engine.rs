@@ -1,17 +1,9 @@
-//! Stage 3 golden: the full multimodal embeddings match the reference
-//! (image-only, interleaved text+image, and text-only parity with `inl-text`).
-//! Needs the cached checkpoint, so it is `#[ignore]`d; run it with
-//! `HF_HOME=... cargo test -p inl-vision --release --test engine -- --ignored`.
-
 mod common;
 
 use common::*;
 use inl_core::{MediaBytes, MultimodalEngine, MultimodalInput};
 use inl_vision::{DeviceSpec, MultimodalEmbedder, MultimodalOptions};
 
-/// `INL_TEST_DEVICE=cpu|metal|cuda` runs the golden on that device (default
-/// CPU). The reference vectors are CPU f32 outputs of the Hugging Face model,
-/// so any device must reproduce them: this is the CUDA / Metal correctness check.
 fn options() -> MultimodalOptions {
     let device = std::env::var("INL_TEST_DEVICE").unwrap_or_else(|_| "cpu".to_string());
     MultimodalOptions::default()
@@ -35,7 +27,6 @@ async fn multimodal_embeddings_match_the_reference() {
     assert_eq!(info.dimension, 768);
     assert!(info.modalities.contains(&inl_core::Modality::Image));
 
-    // Image-only (text absent): the item alone.
     let inputs: Vec<MultimodalInput> = golden
         .images
         .iter()
@@ -51,7 +42,6 @@ async fn multimodal_embeddings_match_the_reference() {
         assert!(cos > 0.9999, "{} image-only cosine {cos}", image.name);
     }
 
-    // Interleaved text + image.
     let input = MultimodalInput {
         text: Some(golden.text_image.text.clone()),
         images: vec![media(&golden.text_image.image)],
@@ -62,7 +52,6 @@ async fn multimodal_embeddings_match_the_reference() {
     eprintln!("text+image cosine = {cos:.8}");
     assert!(cos > 0.9999, "text+image cosine {cos}");
 
-    // Text-only: parity with the reference and with `inl-text` alone.
     let embedding = embedder
         .embed(vec![MultimodalInput {
             text: Some(golden.query.text.clone()),
@@ -89,9 +78,6 @@ async fn multimodal_embeddings_match_the_reference() {
     eprintln!("text-only vs inl-text cosine = {cos:.8}");
     assert!(cos > 0.9999, "text-only vs inl-text cosine {cos}");
 
-    // All of the above in one call: the images share vision passes and the
-    // differently long sequences share a right-padded text pass, which must
-    // not move any vector off its reference.
     let mut inputs = vec![MultimodalInput {
         text: Some(golden.text_image.text.clone()),
         images: vec![media(&golden.text_image.image)],

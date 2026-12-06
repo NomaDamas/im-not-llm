@@ -1,14 +1,3 @@
-//! Throughput benchmark for the in-process sparse encoder.
-//!
-//! ```text
-//! cargo run --release --example bench_sparse -- \
-//!     [--device cpu|metal|cuda|auto] [--dtype f32|f16|bf16] \
-//!     [--batch-size N] [--max-batch-tokens N] [--n N] [--len N]
-//! ```
-//!
-//! Prints one JSON object with chunks/s and tokens/s. `tokens` counts what the
-//! tokenizer actually produced (before any context cut).
-
 use inl_sparse::{SparseEncoder, SparseEngine, SparseOptions, SparseVector};
 
 struct Args {

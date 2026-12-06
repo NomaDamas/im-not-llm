@@ -1,10 +1,3 @@
-//! Live checks of the Apple Neural Engine embedder against the fp32
-//! Sentence-Transformers references of `inl-text`
-//! (`inl-text/tests/fixtures/*/golden_real.json`).
-//!
-//! Each test downloads its pinned package and compiles it for the Neural
-//! Engine on first use (minutes); run with
-//! `cargo test --release -p inl-ane --test ane_live -- --ignored --nocapture`.
 #![cfg(target_os = "macos")]
 
 use inl_ane::{AneEmbedder, AneOptions, AneSparseEncoder};
@@ -33,9 +26,6 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm(a) * norm(b))
 }
 
-/// Load `id`, then embed the fixture batched and one text at a time: every
-/// vector within `min_cosine` of the reference, a packed text the same as
-/// alone, and the same again after an unload.
 async fn matches_the_reference(id: &str, fixture: &str, dimension: usize, min_cosine: f32) {
     let golden = golden(fixture);
     let model = AneEmbedder::new(AneOptions {
@@ -88,19 +78,12 @@ async fn matches_the_reference(id: &str, fixture: &str, dimension: usize, min_co
     assert!(cosine(&again[0], &golden.emb[0]) > min_cosine);
 }
 
-/// The fp16 graphs still meet the 0.9999 the candle engine's f32 test holds
-/// (measured: at least 0.99996 on every row).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: downloads and compiles the EmbeddingGemma 2 ANE package; run with --ignored"]
 async fn embeddinggemma2_matches_the_reference() {
     matches_the_reference("google/embeddinggemma-2", "embeddinggemma2", 768, 0.9999).await;
 }
 
-/// Qwen3's 28 layers on the Neural Engine's fp16 matmuls stay below 0.9999:
-/// the worst golden row measures 0.99965 on an M4 Max (Core ML's own CPU fp16
-/// run of the same graph: 0.9996; candle Metal f16, which accumulates in f32:
-/// 0.99999). Retrieval is unchanged (BEIR SciFact nDCG@10 0.7016 vs 0.7011),
-/// and packing must still not move a vector (0.9999 above).
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: downloads and compiles the Qwen3-Embedding ANE package; run with --ignored"]
 async fn qwen3_embedding_matches_the_reference() {
@@ -131,14 +114,6 @@ fn sparse_cosine(a: &SparseVector, b: &SparseVector) -> f32 {
     a.dot(b) / (a.dot(a).sqrt() * b.dot(b).sqrt())
 }
 
-/// KURE-Sparse-nano against the fp32 Sentence-Transformers SparseEncoder
-/// (`inl-sparse/tests/fixtures/kure_sparse_nano`): every vector close to the
-/// reference, the model-card ranking kept, a packed text the same as alone.
-/// The fp32 PyTorch port of the package graph reproduces the reference at
-/// cosine 1.000000; the Neural Engine's fp16 run measures 0.99883-0.99904
-/// (the same from coremltools and from this crate, so the host pooling adds
-/// nothing). `INL_ANE_KURE_PACKAGE` points at a local package instead of the
-/// pinned one.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: downloads and compiles the KURE-Sparse-nano ANE package; run with --ignored"]
 async fn kure_sparse_nano_matches_the_reference() {
@@ -189,9 +164,6 @@ async fn kure_sparse_nano_matches_the_reference() {
     assert!(!encoder.is_loaded());
 }
 
-/// Functions load on first use: a cold encoder answers a short query without
-/// loading the long functions, and a long text that arrives later loads (and
-/// self-tests) its own function and is still right.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: downloads and compiles the KURE-Sparse-nano ANE package; run with --ignored"]
 async fn functions_load_on_first_use_and_a_late_long_text_is_still_correct() {
@@ -204,8 +176,6 @@ async fn functions_load_on_first_use_and_a_late_long_text_is_still_correct() {
     })
     .unwrap();
 
-    // `load` must not touch Core ML functions: it is the cold-start cost a
-    // `minsync query` pays before its first (short) query.
     let started = std::time::Instant::now();
     encoder.load().await.unwrap();
     let load = started.elapsed().as_secs_f32();
@@ -226,7 +196,6 @@ async fn functions_load_on_first_use_and_a_late_long_text_is_still_correct() {
     );
     assert!(sparse_cosine(&first[0], &SparseRaw::vector(&golden.q)) > 0.998);
 
-    // The longest golden document goes through a larger function, loaded now.
     let longest = golden.docs.iter().max_by_key(|doc| doc.len()).unwrap();
     let index = golden.docs.iter().position(|doc| doc == longest).unwrap();
     let late = encoder
@@ -239,13 +208,10 @@ async fn functions_load_on_first_use_and_a_late_long_text_is_still_correct() {
         similarity > 0.998,
         "late-loaded function cosine {similarity}"
     );
-    // The first function still answers the same after the others loaded.
     let again = encoder.encode(vec![query]).await.unwrap();
     assert!(sparse_cosine(&first[0], &again[0]) > 0.99999);
 }
 
-/// A short query that arrives while a many-call request runs must not wait for
-/// the whole request: the Neural Engine gate is taken per call, not per request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "live: downloads and compiles the Qwen3-Embedding ANE package; run with --ignored"]
 async fn a_short_query_does_not_wait_for_a_whole_long_request() {
@@ -259,7 +225,6 @@ async fn a_short_query_does_not_wait_for_a_whole_long_request() {
     model.load().await.unwrap();
     model.embed(vec!["warm".into()]).await.unwrap();
 
-    // Many long texts: the planner turns them into many calls.
     let long: Vec<String> = (0..24)
         .map(|i| format!("{i} {}", "retrieval embedding vector ".repeat(300)))
         .collect();

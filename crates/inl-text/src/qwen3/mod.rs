@@ -1,17 +1,5 @@
-//! Qwen3 text-embedding model for the in-process native embedder.
-//!
 //! Ported from fastembed-rs 7.0.1 (`src/models/qwen3.rs`, Apache-2.0,
 //! <https://github.com/Anush008/fastembed-rs>); see `THIRD_PARTY_NOTICES.md`.
-//! The architecture and weight names are unchanged, so the same Hugging Face
-//! checkpoints load. What differs from the original:
-//!
-//! * attention runs on a per-device backend (see [`attention`]) instead of one
-//!   eager implementation, which removes the quadratic score-matrix memory;
-//! * RMSNorm uses candle's fused kernel;
-//! * the padding mask is built on the host in one pass, and the rotary tables
-//!   are computed once at load time;
-//! * only the last token is normalized, since it is the only one pooled;
-//! * the final L2 normalization runs in f32 whatever the model dtype.
 
 pub use inl_core::attention::{AttentionBackend, AttentionRequest};
 
@@ -51,7 +39,6 @@ impl Config {
     }
 }
 
-/// Qwen3-VL embedding checkpoints nest the language model's config and weights.
 #[derive(Deserialize)]
 struct VisionLanguageConfig {
     text_config: Config,
@@ -115,11 +102,6 @@ impl Module for Mlp {
     }
 }
 
-/// `cos` / `sin` of every position below the tokenizer's maximum length,
-/// `[positions, head_dim / 2]` in the model dtype: the layout
-/// [`candle_nn::rotary_emb::rope`] reads (it applies the half-split rotation to
-/// each `(x[i], x[i + head_dim / 2])` pair, the same function the hand-written
-/// `x * cos + rotate_half(x) * sin` computed with five kernels instead of one).
 struct RotaryTable {
     cos: Tensor,
     sin: Tensor,
@@ -152,14 +134,11 @@ impl RotaryTable {
         })
     }
 
-    /// `[seq, head_dim / 2]` contiguous rows.
     fn rows(&self, seq: usize) -> Result<(Tensor, Tensor)> {
         Ok((self.cos.narrow(0, 0, seq)?, self.sin.narrow(0, 0, seq)?))
     }
 }
 
-/// The half-split rotary the fused kernel applies, for the CPU fallback in
-/// tests: `x * [cos, cos] + rotate_half(x) * [sin, sin]`.
 #[cfg(test)]
 fn rotate_half(x: &Tensor) -> Result<Tensor> {
     use candle_core::D;
@@ -334,8 +313,6 @@ impl Qwen3Model {
         })
     }
 
-    /// Final hidden state of the last position of every row, `[batch, hidden]`.
-    /// Rows are left padded by `pad_lens`, so the last position is always a real token.
     fn forward_last(&self, input_ids: &Tensor, pad_lens: &[usize]) -> Result<Tensor> {
         let (batch, seq) = input_ids.dims2()?;
         if pad_lens.len() != batch {
@@ -363,10 +340,8 @@ pub struct Qwen3Embedder {
     tokenizer: Tokenizer,
 }
 
-/// Where and how to load a model.
 pub struct LoadOptions<'a> {
     pub repo_id: &'a str,
-    /// Cache used when `HF_HOME` is not set.
     pub default_cache_dir: PathBuf,
     pub device: &'a Device,
     pub dtype: DType,
@@ -411,7 +386,6 @@ impl Qwen3Embedder {
     }
 
     fn new(model: Qwen3Model, mut tokenizer: Tokenizer, max_length: usize) -> InlResult<Self> {
-        // Left padding keeps the last position a real token for last-token pooling.
         tokenizer.with_padding(Some(PaddingParams {
             strategy: PaddingStrategy::BatchLongest,
             direction: PaddingDirection::Left,
@@ -434,7 +408,6 @@ impl Qwen3Embedder {
         self.model.backend
     }
 
-    /// Unit-length embeddings, one per input.
     pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -476,7 +449,6 @@ mod tests {
     use candle_core::D;
     use std::collections::HashMap;
 
-    /// Deterministic pseudo-random values in [-0.5, 0.5).
     fn pseudo(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(7);
         (0..len)
@@ -503,7 +475,6 @@ mod tests {
         }
     }
 
-    /// Random weights with the checkpoint's tensor names.
     fn tiny_weights(cfg: &Config, device: &Device) -> HashMap<String, Tensor> {
         let mut weights = HashMap::new();
         let mut seed = 0;
@@ -655,7 +626,6 @@ mod tests {
             let alone = embedder.embed(&["c d e"]).unwrap().remove(0);
             let norm: f32 = alone.iter().map(|x| x * x).sum::<f32>().sqrt();
             assert!((norm - 1.0).abs() < 1e-5, "{backend:?}: norm {norm}");
-            // Batched with a longer text, so the short one is left padded.
             let batched = embedder
                 .embed(&["a b c d e f a b c d", "c d e"])
                 .unwrap()
@@ -676,8 +646,6 @@ mod tests {
 
     #[test]
     fn fused_rope_matches_the_manual_half_split_rotation() {
-        // The fused kernel applies the same half-split rotation the hand-written
-        // `x * [cos, cos] + rotate_half(x) * [sin, sin]` did, in one kernel.
         let device = Device::Cpu;
         let cfg = tiny_config();
         let (heads, seq) = (2usize, 5usize);

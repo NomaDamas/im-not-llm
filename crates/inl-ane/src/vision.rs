@@ -1,13 +1,3 @@
-//! The host half of the EmbeddingGemma 2 vision functions of an ANE package.
-//!
-//! The package's `EmbeddingGemma2Vision` model starts after patch extraction
-//! and learned position lookup, and ends before the text tower: the host
-//! turns a preprocessed image into the five fp16 inputs of `vision_{B}`
-//! (budget `B` soft tokens, `9B` patches), reads back `B` soft-token rows of
-//! the text tower's width, and places the first `valid / 9` of them in the
-//! text sequence where the `<|image|>` placeholders are. Everything here is
-//! plain Rust (no Core ML), so the contract is tested on any machine.
-
 use crate::table::TokenTable;
 use half::f16;
 use inl_core::{InlError, Result};
@@ -16,75 +6,51 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Values of one patch: 16 rows x 16 columns x RGB.
 pub(crate) const PATCH_VALUES: usize = 16 * 16 * 3;
-/// Side of the pooling window: patches per soft token side.
 pub(crate) const POOL_KERNEL: usize = 3;
-/// Rows of the learned position table per axis the package ships.
 pub(crate) const TABLE_AXIS_ROWS: usize = 1024;
-/// Width of a position embedding (the vision tower's hidden size).
 pub(crate) const POSITION_WIDTH: usize = 768;
-/// The package file holding the position table (`[2, 1024, 768]` fp16).
 pub(crate) const POSITION_TABLE_FILE: &str = "position_embeddings.f16";
 
-/// `<|image|>`: the placeholder a text puts where an image goes.
 pub(crate) const IMAGE_PLACEHOLDER: &str = "<|image|>";
-/// `<|image>`: opens an image's block of soft tokens.
 pub(crate) const IMAGE_OPEN: &str = "<|image>";
-/// `<image|>`: closes it.
 pub(crate) const IMAGE_CLOSE: &str = "<image|>";
-/// Token ids of the three, as `manifest.json` → `special_tokens` names them;
-/// the tokenizer is checked against them at load.
 pub(crate) const IMAGE_PLACEHOLDER_ID: u32 = 258880;
 pub(crate) const IMAGE_OPEN_ID: u32 = 255999;
 pub(crate) const IMAGE_CLOSE_ID: u32 = 258882;
-/// `<|video|>`: the placeholder a text puts where a video goes; each frame of
-/// the video is bracketed like an image and holds this token.
 pub(crate) const VIDEO_PLACEHOLDER: &str = "<|video|>";
 pub(crate) const VIDEO_PLACEHOLDER_ID: u32 = 258884;
-/// Frames the reference processor keeps of a video at most.
 pub(crate) const REFERENCE_MAX_FRAMES: usize = 32;
-/// `<|audio|>`: the placeholder a text puts where an audio clip goes.
 pub(crate) const AUDIO_PLACEHOLDER: &str = "<|audio|>";
-/// `<|audio>` and `<audio|>` bracket a clip's block of soft tokens.
 pub(crate) const AUDIO_OPEN: &str = "<|audio>";
 pub(crate) const AUDIO_CLOSE: &str = "<audio|>";
-/// Their token ids, as `manifest.json` → `special_tokens` names them.
 pub(crate) const AUDIO_PLACEHOLDER_ID: u32 = 258881;
 pub(crate) const AUDIO_OPEN_ID: u32 = 256000;
 pub(crate) const AUDIO_CLOSE_ID: u32 = 258883;
 
-/// `manifest.json` → `vision`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct VisionManifest {
-    /// The `.mlpackage` family name in `packages` (`EmbeddingGemma2Vision`).
     pub package: String,
-    /// Functions by name (`vision_70`, ...).
     pub functions: BTreeMap<String, VisionFunction>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 pub(crate) struct VisionFunction {
-    /// Soft tokens the function returns rows for (the budget `B`).
     pub max_tokens: usize,
-    /// Patches the function takes (`9 B`).
     pub patches: usize,
 }
 
 impl VisionManifest {
-    /// Budgets the package has a function for, ascending.
     pub(crate) fn budgets(&self) -> Vec<usize> {
         let mut budgets: Vec<usize> = self.functions.values().map(|f| f.max_tokens).collect();
         budgets.sort_unstable();
         budgets
     }
 
-    /// The function name of `budget`.
     pub(crate) fn function_name(budget: usize) -> String {
         format!("vision_{budget}")
     }
 
-    /// The function serving `budget`, checked against the `9 B` patch contract.
     pub(crate) fn function(&self, budget: usize) -> Result<VisionFunction> {
         let function = self
             .functions
@@ -113,8 +79,6 @@ impl VisionManifest {
     }
 }
 
-/// The learned position table: `[2, 1024, 768]` fp16, axis 0 for `x`, axis 1
-/// for `y`.
 pub(crate) struct PositionTable {
     values: Vec<f16>,
 }
@@ -158,7 +122,6 @@ impl PositionTable {
         &self.values[start..start + POSITION_WIDTH]
     }
 
-    /// `table[0][x] + table[1][y]` (summed in f32, rounded to fp16) into `out`.
     pub(crate) fn embedding(&self, x: usize, y: usize, out: &mut [f16]) -> Result<()> {
         if x >= TABLE_AXIS_ROWS || y >= TABLE_AXIS_ROWS {
             return Err(InlError::InvalidInput(format!(
@@ -173,25 +136,16 @@ impl PositionTable {
     }
 }
 
-/// The five inputs of `vision_{B}` for one image.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VisionFeed {
-    /// `[9B, 768]`.
     pub patches: Vec<f16>,
-    /// `[9B, 2]`: `(x, y)`, `-1` on padding.
     pub positions: Vec<f16>,
-    /// `[9B, 768]`: `table[0][x] + table[1][y]`, zero on padding.
     pub position_embeddings: Vec<f16>,
-    /// `[9B]`: 1 for a real patch.
     pub valid: Vec<f16>,
-    /// `[B, 9B]`: `1/9` at `[(x/3) + (cols/3) * (y/3), p]` for a real patch p.
     pub pool: Vec<f16>,
-    /// Soft tokens the image produces: real patches / 9.
     pub tokens: usize,
 }
 
-/// The inputs of the function of `budget` for `image` (preprocessed for that
-/// budget).
 pub(crate) fn feed(
     image: &PreprocessedImage,
     budget: usize,
@@ -278,14 +232,10 @@ pub(crate) fn feed(
     })
 }
 
-/// An image's, a video frame's or an audio clip's block: its opening token, one
-/// placeholder per soft token and its closing token.
 fn block(open: &str, placeholder: &str, tokens: usize, close: &str) -> String {
     format!("{open}{}{close}", placeholder.repeat(tokens))
 }
 
-/// How many soft tokens each piece of media of one input produced: `images[i]`
-/// for image i, `videos[v][f]` for frame f of video v, `audios[a]` for clip a.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Counts {
     pub images: Vec<usize>,
@@ -303,8 +253,6 @@ impl Counts {
     }
 }
 
-/// The soft-token rows of one input's media, each kind back to back in placeholder
-/// order (`[n, hidden]`, as the vision and audio functions produced them).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Rows {
     pub images: Vec<f16>,
@@ -312,10 +260,6 @@ pub(crate) struct Rows {
     pub audios: Vec<f16>,
 }
 
-/// `text` with each `<|image|>` replaced by its image's block, each `<|video|>`
-/// by the blocks of its frames (bracketed like images) and each `<|audio|>` by its
-/// clip's block, the way the reference processor expands them; each kind is
-/// consumed in text order.
 pub(crate) fn expand_placeholders(text: &str, counts: &Counts) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut remaining = text;
@@ -389,9 +333,6 @@ pub(crate) fn expand_placeholders(text: &str, counts: &Counts) -> Result<String>
     Ok(out)
 }
 
-/// The text of an input that has media and no text: one placeholder per image,
-/// then per video, then per audio clip, joined with spaces (what the reference
-/// joins).
 pub(crate) fn placeholders_only(images: usize, videos: usize, audios: usize) -> String {
     std::iter::repeat_n(IMAGE_PLACEHOLDER, images)
         .chain(std::iter::repeat_n(VIDEO_PLACEHOLDER, videos))
@@ -400,16 +341,10 @@ pub(crate) fn placeholders_only(images: usize, videos: usize, audios: usize) -> 
         .join(" ")
 }
 
-/// Frames a video may contribute: the reference cap of 32, lowered when that
-/// many blocks of `budget + 2` rows would not fit `max_length`; never zero.
 pub(crate) fn video_frame_limit(max_length: usize, budget: usize) -> usize {
     (max_length / (budget + 2)).clamp(1, REFERENCE_MAX_FRAMES)
 }
 
-/// The `inputs_embeds` rows of `ids`: token rows from `table` (already scaled
-/// by the package's `sqrt(512)`), and where an id is the image, video or audio
-/// placeholder the next soft-token row of that kind in `rows`, used as the
-/// vision and audio functions produced them (not scaled again).
 pub(crate) fn assemble_rows(table: &TokenTable, ids: &[u32], rows: &Rows) -> Result<Vec<f16>> {
     let hidden = table.hidden();
     let check = |soft: &[f16], placeholder_id: u32, name: &str| -> Result<()> {
@@ -448,9 +383,6 @@ pub(crate) fn assemble_rows(table: &TokenTable, ids: &[u32], rows: &Rows) -> Res
     Ok(out)
 }
 
-/// The package self-test's procedural image of `gx x gy` patches for
-/// `budget`: pixels and `(x, y)` positions of the padded `[9B]` patch list.
-/// (`gx * gy` must not exceed `9 * budget`; the caller checks.)
 pub(crate) fn selftest_pattern(gx: usize, gy: usize, budget: usize) -> (Vec<f32>, Vec<i64>) {
     let patches = budget * POOL_KERNEL * POOL_KERNEL;
     let mut pixels = vec![0f32; patches * PATCH_VALUES];
@@ -479,7 +411,6 @@ pub(crate) fn selftest_pattern(gx: usize, gy: usize, budget: usize) -> (Vec<f32>
     (pixels, positions)
 }
 
-/// Cosine and relative Frobenius error of `actual` against `expected`.
 pub(crate) fn digest_metrics(actual: &[f32], expected: &[f32]) -> (f64, f64) {
     let (mut dot, mut norm_a, mut norm_b, mut diff) = (0f64, 0f64, 0f64, 0f64);
     for (&a, &b) in actual.iter().zip(expected) {
@@ -511,8 +442,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A position table whose entries say where they came from: axis 0 holds
-    /// `x`, axis 1 holds `100 * y`, in the first channel only.
     fn labelled_table() -> PositionTable {
         let mut values = vec![f16::ZERO; 2 * TABLE_AXIS_ROWS * POSITION_WIDTH];
         for row in 0..TABLE_AXIS_ROWS {
@@ -522,7 +451,6 @@ mod tests {
         PositionTable::from_values(values).unwrap()
     }
 
-    /// A budget-2 (18 patch) image of `cols x rows` real patches.
     fn image(cols: usize, rows: usize, budget: usize) -> PreprocessedImage {
         let max_patches = budget * 9;
         let mut pixel_values = vec![0f32; max_patches * PATCH_VALUES];
@@ -604,13 +532,11 @@ mod tests {
         let valid: Vec<f32> = feed.valid.iter().map(|v| v.to_f32()).collect();
         assert_eq!(&valid[..9], &[1.0; 9]);
         assert_eq!(&valid[9..], &[0.0; 9]);
-        // Padding keeps -1 in `positions` and an all-zero position embedding.
         assert_eq!(feed.positions[9 * 2].to_f32(), -1.0);
         assert_eq!(feed.positions[9 * 2 + 1].to_f32(), -1.0);
         let padded = &feed.position_embeddings[9 * POSITION_WIDTH..10 * POSITION_WIDTH];
         assert!(padded.iter().all(|v| v.to_f32() == 0.0));
-        // Real patches carry table[0][x] + table[1][y].
-        let patch = 2 * 3 + 1; // x = 1, y = 2
+        let patch = 2 * 3 + 1;
         assert_eq!(
             feed.position_embeddings[patch * POSITION_WIDTH].to_f32(),
             1.0 + 1.0
@@ -622,7 +548,6 @@ mod tests {
     #[test]
     fn the_pool_averages_each_three_by_three_block_into_its_row_major_token() {
         let table = labelled_table();
-        // Two blocks side by side: x 0..3 is token 0, x 3..6 is token 1.
         let wide = feed(&image(6, 3, 2), 2, &table).unwrap();
         assert_eq!(wide.tokens, 2);
         let third = f16::from_f32(1.0 / 9.0).to_f32();
@@ -632,7 +557,6 @@ mod tests {
             assert_eq!(pool_at(&wide, 2, token, patch), third, "patch {patch}");
             assert_eq!(pool_at(&wide, 2, 1 - token, patch), 0.0, "patch {patch}");
         }
-        // Two blocks one above the other: y 0..3 is token 0, y 3..6 token 1.
         let tall = feed(&image(3, 6, 2), 2, &table).unwrap();
         for patch in 0..18 {
             let token = (patch / 3) / 3;
@@ -669,7 +593,6 @@ mod tests {
 
     #[test]
     fn more_blocks_than_the_budget_has_tokens_is_rejected() {
-        // 6 x 6 patches pool to 4 tokens: more than the 2 a budget-2 function returns.
         let mut image = image(6, 3, 2);
         image.position_ids[2 * 17 + 1] = 6;
         image.position_ids[2 * 17] = 5;
@@ -719,8 +642,6 @@ mod tests {
     fn soft_tokens_replace_the_placeholder_rows_and_nothing_else() {
         let dir = tempfile::tempdir().unwrap();
         let mut ids = vec![0u32, IMAGE_PLACEHOLDER_ID, IMAGE_PLACEHOLDER_ID, 2];
-        // The table needs the placeholder id as a row too (the reference
-        // tokenizer's id space), so make it big enough.
         let rows = IMAGE_PLACEHOLDER_ID as usize + 1;
         let table = token_table(dir.path(), rows, 2, 4.0);
         let soft: Vec<f16> = [10.0f32, 11.0, 20.0, 21.0]
@@ -737,9 +658,7 @@ mod tests {
         )
         .unwrap();
         let got: Vec<f32> = rows.iter().map(|v| v.to_f32()).collect();
-        // id 0 -> row value 1 * 4; id 2 -> row value 3 * 4; soft rows verbatim.
         assert_eq!(got, [4.0, 4.0, 10.0, 11.0, 20.0, 21.0, 12.0, 12.0]);
-        // One soft row short, or one too many, is an error.
         assert!(assemble_rows(
             &table,
             &ids,
@@ -763,7 +682,6 @@ mod tests {
 
     #[test]
     fn a_video_placeholder_becomes_one_image_style_block_per_frame_in_order() {
-        // Each frame is bracketed like an image but holds video placeholders.
         let expanded = expand_placeholders(
             "a <|video|> b",
             &Counts {
@@ -833,9 +751,7 @@ mod tests {
         };
         let got = assemble_rows(&table, &ids, &both).unwrap();
         let got: Vec<f32> = got.iter().map(|v| v.to_f32()).collect();
-        // video rows in order around the image row; token rows scaled.
         assert_eq!(got, [4.0, 4.0, 1.0, 1.5, 7.0, 7.5, 2.0, 2.5, 12.0, 12.0]);
-        // A short pool of either kind is an error, not a silent reuse.
         let short = Rows {
             images: soft(&[7.0, 7.5]),
             videos: soft(&[1.0, 1.5]),
@@ -851,18 +767,14 @@ mod tests {
 
     #[test]
     fn a_video_keeps_the_reference_frame_cap_unless_its_blocks_would_not_fit() {
-        // 32 frames, the reference cap, when the context holds them.
         assert_eq!(video_frame_limit(8192, 140), 32);
-        // Lowered when 32 blocks of (budget + 2) rows exceed the context.
         assert_eq!(video_frame_limit(8192, 280), 29);
         assert_eq!(video_frame_limit(300, 140), 2);
-        // Never zero.
         assert_eq!(video_frame_limit(10, 280), 1);
     }
 
     #[test]
     fn an_audio_placeholder_becomes_one_audio_block() {
-        // Audio is bracketed by its own start and end tokens.
         let expanded = expand_placeholders(
             "a <|audio|> b <|image|>",
             &Counts {
@@ -921,7 +833,6 @@ mod tests {
             .map(|v| v.to_f32())
             .collect();
         assert_eq!(got, [4.0, 4.0, 1.0, 1.5, 7.0, 7.5, 2.0, 2.5, 12.0, 12.0]);
-        // One audio row short is an error.
         let short = Rows {
             images: soft(&[7.0, 7.5]),
             audios: soft(&[1.0, 1.5]),
@@ -937,14 +848,9 @@ mod tests {
         assert_eq!(positions.len(), 18 * 2);
         assert_eq!(&positions[..4], &[0, 0, 1, 0]);
         assert!(positions[4..].iter().all(|&p| p == -1));
-        // r = 0, c = 0, ch = 0 at X = 0, Y = 0: 0. r = 0, c = 1, ch = 2 at
-        // X = 1: (5 + 140) % 256 = 145 (no 24-pixel stripe yet).
         assert_eq!(pixels[0], 0.0);
         assert_eq!(pixels[3 + 2], 145.0 / 255.0);
-        // The 24 px stripe flips parity: X = 24 (patch 1, c = 8), Y = 0, ch = 0:
-        // (120 + 90) % 256 = 210.
         assert_eq!(pixels[PATCH_VALUES + 8 * 3], 210.0 / 255.0);
-        // Padding patches are zero.
         assert!(pixels[2 * PATCH_VALUES..].iter().all(|&v| v == 0.0));
     }
 

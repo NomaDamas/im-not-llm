@@ -1,21 +1,3 @@
-//! The Gemma 4 vision tower (`vision_tower.*` + `embed_vision.*`) used by
-//! EmbeddingGemma 2, written against `transformers` `Gemma4VisionModel`
-//! (Apache-2.0):
-//!
-//! * patch embedder: `2 * (x - 0.5)`, a bias-free input projection, and a
-//!   2-D position-embedding table lookup summed over `(x, y)` (padding zeroed);
-//! * 16 bidirectional encoder layers with axial 2-D RoPE, query/key RMSNorm
-//!   (with weight) and a weight-free value RMSNorm, attention scaling `1.0`;
-//! * a per-layer MLP `gelu_pytorch_tanh(gate) * up -> down`;
-//! * `3 x 3` spatial average pooling in patch-position order, scaled by
-//!   `sqrt(hidden_size)` in float32, then the padding rows stripped;
-//! * `embed_vision`: a weight-free RMSNorm and a `768 -> text_hidden` projection
-//!   into the text tower's space.
-//!
-//! The checkpoint stores the projection weights wrapped in `Gemma4ClippableLinear`
-//! (`.linear.weight`); with `use_clipped_linears = false` the clamps are the
-//! identity, so plain bias-free linears are equivalent.
-
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::rotary_emb::rope_thd as fused_rope;
 use candle_nn::{linear_no_bias, Activation, Linear, VarBuilder};
@@ -28,15 +10,8 @@ use crate::preprocess::{PATCH_SIZE, POOLING_KERNEL};
 /// finite; padding query rows are discarded downstream anyway.
 const MASKED: f32 = -1e9;
 
-/// Query rows processed per attention block by the tiled path (bounds the score
-/// matrix). A larger tile trades memory for fewer, wider matmuls; the CUDA
-/// benchmark sweeps it via [`ATTENTION_TILE_ENV`] or
-/// [`VisionTower::with_attention_tile`].
 const DEFAULT_ATTENTION_TILE: usize = 256;
 
-/// Environment override for the vision attention query tile (a positive
-/// integer). Read when a [`VisionTower`] is built; [`VisionTower::with_attention_tile`]
-/// overrides it. Lets the benchmark sweep the tile without rebuilding.
 pub const ATTENTION_TILE_ENV: &str = "INL_VISION_ATTENTION_TILE";
 
 #[derive(Deserialize, Debug, Clone)]
@@ -45,7 +20,6 @@ struct RopeParameters {
     rope_type: String,
 }
 
-/// The checkpoint's `vision_config`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct VisionConfig {
     pub hidden_size: usize,
@@ -68,14 +42,12 @@ pub struct VisionConfig {
     use_clipped_linears: bool,
 }
 
-/// Only the vision half of the checkpoint config.
 #[derive(Deserialize)]
 struct CheckpointConfig {
     vision_config: VisionConfig,
 }
 
 impl VisionConfig {
-    /// Parse the `vision_config` block of a checkpoint `config.json`.
     pub fn parse(bytes: &[u8]) -> InlResult<Self> {
         let checkpoint: CheckpointConfig = serde_json::from_slice(bytes).map_err(|error| {
             InlError::Inference(format!("config.json has no vision_config: {error}"))
@@ -130,8 +102,6 @@ impl VisionConfig {
     }
 }
 
-/// RMSNorm with an optional weight (the value norm has none), matching
-/// `Gemma4RMSNorm`.
 struct RmsNorm {
     weight: Option<Tensor>,
     dim: usize,
@@ -187,19 +157,13 @@ impl RmsNorm {
     }
 }
 
-/// How the vision tower computes attention scores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionImpl {
-    /// Query-tiled `softmax(q k^T + mask) v`: the score matrix never exists at once.
     Tiled,
-    /// Metal's fused scaled-dot-product kernel.
     MetalSdpa,
 }
 
 impl AttentionImpl {
-    /// `Auto` takes the fused Metal kernel where there is one; `Eager` and
-    /// `Tiled` both mean the tiled reference path; `Fused` is an error where no
-    /// fused kernel exists.
     pub fn resolve(
         request: inl_core::attention::AttentionRequest,
         device: &Device,
@@ -219,10 +183,6 @@ impl AttentionImpl {
     }
 }
 
-/// `softmax(q k^T + mask) v` with scaling 1.0 over `q, k, v: [B, H, T, D]`.
-///
-/// The additive key `mask` (`[B, 1, 1, T]`) keeps padding keys out of every
-/// real row; rows of padding queries are unspecified (the pooler strips them).
 fn masked_attention(
     q: &Tensor,
     k: &Tensor,
@@ -405,32 +365,17 @@ impl EncoderLayer {
     }
 }
 
-/// The pooled, `sqrt(hidden)`-scaled, padding-stripped vision features and how
-/// many of them belong to each batch row.
 pub struct VisionOutput {
-    /// `[total_soft_tokens, hidden_size]` (the `vision_tower` output, before
-    /// `embed_vision`).
     pub hidden: Tensor,
-    /// Soft tokens per batch row (image or frame).
     pub tokens_per_row: Vec<usize>,
 }
 
-/// One image/frame's padded inputs.
 pub struct VisionBatch<'a> {
-    /// `[batch, max_patches, 3 * 16 * 16]`, padded rows zero.
     pub pixel_values: &'a Tensor,
-    /// `[batch, max_patches, 2]` `(x, y)`, padded rows `(-1, -1)`.
     pub position_ids: &'a Tensor,
-    /// `[batch, max_patches]`, 1 for a padding patch.
     pub padding: &'a Tensor,
-    /// `position_ids` on the host, `[batch * max_patches, 2]` row-major: the
-    /// same `(x, y)` values as [`Self::position_ids`]. The pooler derives its
-    /// slot layout from here, so it never copies the tensor back to the host.
     pub pool_positions: &'a [i64],
-    /// `padding` on the host, `batch * max_patches`, `1.0` for a padding patch:
-    /// the same values as [`Self::padding`], kept for the pooler.
     pub pool_padding: &'a [f32],
-    /// Soft tokens the pooler should produce per image (the token budget).
     pub output_length: usize,
 }
 
@@ -445,18 +390,11 @@ pub struct VisionTower {
     device: Device,
     dtype: DType,
     attention: AttentionImpl,
-    /// Axial RoPE `1 / theta^(2i/spatial)` for `i in 0..spatial/2`, `[1, 1, f]`
-    /// f32. Constant across forwards, so it is built once at load rather than
-    /// rebuilt and re-uploaded every pass.
     rope_inv_freq: Tensor,
-    /// Query rows per tiled-attention block.
     attention_tile: usize,
 }
 
 impl VisionTower {
-    /// Build from a `VarBuilder` rooted at the checkpoint root (it reads
-    /// `vision_tower.*` and `embed_vision.*`). `text_hidden` is the width of a
-    /// row of the text tower's `inputs_embeds` (the projection output size).
     pub fn new(cfg: VisionConfig, text_hidden: usize, vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
         let dtype = vb.dtype();
@@ -497,8 +435,6 @@ impl VisionTower {
         })
     }
 
-    /// Override the tiled-attention query tile (overrides [`ATTENTION_TILE_ENV`]).
-    /// A zero tile is rejected; the tiled path would never advance.
     pub fn with_attention_tile(mut self, tile: usize) -> inl_core::Result<Self> {
         if tile == 0 {
             return Err(inl_core::InlError::Config(
@@ -509,14 +445,10 @@ impl VisionTower {
         Ok(self)
     }
 
-    /// The tiled-attention query tile this tower was built with.
     pub fn attention_tile(&self) -> usize {
         self.attention_tile
     }
 
-    /// Choose the attention implementation. A tower starts on the tiled
-    /// reference path; the engine passes the caller's request (`Auto` takes the
-    /// fused kernel where one exists).
     pub fn with_attention(
         mut self,
         request: inl_core::attention::AttentionRequest,
@@ -533,12 +465,8 @@ impl VisionTower {
         &self.cfg
     }
 
-    /// `x` and `y` position tables summed per patch, zero on padding rows.
-    /// `positions` is `position_ids` as f32; `keep` is `1 - padding`,
-    /// `[batch, patches, 1]` in the model dtype.
     fn position_embeddings(&self, positions: &Tensor, keep: &Tensor) -> Result<Tensor> {
         let (batch, patches, _) = positions.dims3()?;
-        // Padding rows are (-1, -1): clamp them onto row 0; `keep` zeroes them.
         let index = |axis: usize| -> Result<Tensor> {
             positions
                 .narrow(2, axis, 1)?
@@ -555,15 +483,10 @@ impl VisionTower {
             .broadcast_mul(keep)
     }
 
-    /// Axial RoPE tables from f32 `positions` `[batch, seq, 2]`: the x- and
-    /// y-half frequencies as separate `cos`/`sin` `[batch, seq, head_dim/4]`
-    /// tables. Kept split so each half can be rotated by candle's fused rotary
-    /// kernel ([`axial_rope`]) without rebuilding the doubled table.
     fn rope(&self, positions: &Tensor) -> Result<RopeTables> {
         RopeTables::new(&self.rope_inv_freq, positions, self.dtype)
     }
 
-    /// Additive key mask `[batch, 1, 1, seq]`: `MASKED` on padding keys.
     fn attention_mask(&self, padding: &Tensor) -> Result<Tensor> {
         let (batch, seq) = padding.dims2()?;
         padding
@@ -573,7 +496,6 @@ impl VisionTower {
             .to_dtype(self.dtype)
     }
 
-    /// Run the encoder and pooler, then `embed_vision`.
     pub fn forward(&self, batch: VisionBatch<'_>) -> Result<VisionOutput> {
         let (batch_size, patches, _) = batch.pixel_values.dims3()?;
         let positions = batch.position_ids.to_dtype(DType::F32)?;
@@ -607,20 +529,11 @@ impl VisionTower {
         })
     }
 
-    /// `embed_vision`: a weight-free RMSNorm followed by the projection into the
-    /// text tower's space. `hidden` is `[n, hidden_size]` (a `vision_tower`
-    /// output).
     pub fn embed_vision(&self, hidden: &Tensor) -> Result<Tensor> {
         let normalized = self.embed_norm.forward(&hidden.to_dtype(self.dtype)?)?;
         normalized.apply(&self.embed_projection)
     }
 
-    /// Average each `k x k` block of patches into one soft token, scale by
-    /// `sqrt(hidden_size)` and keep the tokens that received patches. The slot
-    /// layout comes from the host `(x, y)` positions and padding flags the
-    /// caller already has (the preprocessed image), so nothing is copied back
-    /// from the device; only the slot tables go up. The hidden states stay on
-    /// the device (`index_add` + `index_select`).
     fn pool(
         &self,
         hidden: &Tensor,
@@ -663,17 +576,12 @@ struct PooledOutput {
     tokens_per_row: Vec<usize>,
 }
 
-/// The host-side pool layout: each patch's target slot (`discard` for padding
-/// and out-of-budget patches) and the kept slots in row-major order.
 struct PoolLayout {
     slots: Vec<u32>,
     selected: Vec<u32>,
     tokens_per_row: Vec<usize>,
 }
 
-/// Map each patch to its pooling slot from the host `(x, y)` positions and
-/// padding flags, in patch order within each row. A patch lands in the discard
-/// slot when it is padding or its `(x, y)` block is past `output_length`.
 fn pool_layout(
     positions: &[i64],
     padding: &[f32],
@@ -689,8 +597,6 @@ fn pool_layout(
             padding.len()
         );
     }
-    // Target slot of every patch; padding and out-of-budget patches go to
-    // a trailing discard slot.
     let discard = (batch * output_length) as u32;
     let mut slots = Vec::with_capacity(batch * patches);
     let mut counts = vec![0u32; batch * output_length];
@@ -734,8 +640,6 @@ fn pool_layout(
     })
 }
 
-/// The tiled-attention query tile: [`ATTENTION_TILE_ENV`] when set to a positive
-/// integer, else [`DEFAULT_ATTENTION_TILE`].
 fn attention_tile_from_env() -> usize {
     std::env::var(ATTENTION_TILE_ENV)
         .ok()
@@ -744,8 +648,6 @@ fn attention_tile_from_env() -> usize {
         .unwrap_or(DEFAULT_ATTENTION_TILE)
 }
 
-/// Axial RoPE frequencies for one forward, with the x- and y-half tables kept
-/// separate so each half can be fed to candle's fused rotary kernel.
 struct RopeTables {
     cos_x: Tensor,
     sin_x: Tensor,
@@ -754,9 +656,6 @@ struct RopeTables {
 }
 
 impl RopeTables {
-    /// The constant `1 / theta^(2i/spatial)` table `[1, 1, head_dim/4]` f32,
-    /// where `spatial = head_dim/2`. Independent of the positions, so it is
-    /// built once at load.
     fn build_inv_freq(cfg: &VisionConfig, device: &Device) -> Result<Tensor> {
         let spatial = cfg.head_dim / 2;
         let theta = cfg.rope_parameters.rope_theta as f32;
@@ -766,8 +665,6 @@ impl RopeTables {
         Tensor::from_vec(inv_freq, (1, 1, spatial / 2), device)
     }
 
-    /// The x- and y-half tables `[batch, seq, head_dim/4]` for `positions`
-    /// `[batch, seq, 2]` (f32), in the model `dtype`.
     fn new(inv_freq: &Tensor, positions: &Tensor, dtype: DType) -> Result<Self> {
         let x = positions.narrow(2, 0, 1)?.broadcast_mul(inv_freq)?;
         let y = positions.narrow(2, 1, 1)?.broadcast_mul(inv_freq)?;
@@ -780,15 +677,6 @@ impl RopeTables {
     }
 }
 
-/// Rotate `x` `[batch, seq, heads, head_dim]` by the axial 2-D RoPE in place
-/// and return the same layout.
-///
-/// The head splits into an x-half and a y-half, each rotated independently with
-/// its own frequencies. Each half is exactly candle's fused rotary kernel
-/// (`candle_nn::rotary_emb::rope_thd`: `[b, t, h, d]` with a `[b, t, d/2]`
-/// table), so the rotation is two kernels over the halves instead of the
-/// `narrow`/`cat`/`mul`/`add` chain the reference spelling needed, and the
-/// `[batch, seq, heads, head_dim]` layout is kept (the caller transposes).
 fn axial_rope(x: &Tensor, rope: &RopeTables) -> Result<Tensor> {
     let dim = x.dim(3)?;
     let half = dim / 2;
@@ -818,8 +706,6 @@ mod tests {
         assert_eq!(cfg.num_hidden_layers, 16);
     }
 
-    /// q/k/v over `seq` tokens whose last `seq - real` keys are padding,
-    /// deterministic (`ramp`) so a failure reproduces across runs and devices.
     fn attention_case(
         device: &Device,
         seq: usize,
@@ -859,7 +745,6 @@ mod tests {
             DEFAULT_ATTENTION_TILE,
         )
         .unwrap();
-        // Same result when the padding keys are physically removed.
         let kr = k.narrow(2, 0, 31).unwrap().contiguous().unwrap();
         let vr = v.narrow(2, 0, 31).unwrap().contiguous().unwrap();
         let scores = q.matmul(&kr.transpose(2, 3).unwrap()).unwrap();
@@ -923,7 +808,6 @@ mod tests {
         assert!(AttentionImpl::resolve(AttentionRequest::Fused, &cpu, 64).is_err());
     }
 
-    /// Deterministic pseudo-random f32 in `[-1, 1]` (`len` values, `seed`ed).
     fn ramp(len: usize, seed: u64) -> Vec<f32> {
         const A: u64 = 6364136223846793005;
         const C: u64 = 1442695040888963407;
@@ -936,8 +820,6 @@ mod tests {
             .collect()
     }
 
-    /// The checkpoint config JSON with a chosen `head_dim` (everything else
-    /// fixed), for config-validation boundary tests.
     fn config_json(head_dim: usize) -> String {
         format!(
             r#"{{"vision_config": {{
@@ -955,9 +837,6 @@ mod tests {
         VisionConfig::parse(config_json(64).as_bytes()).unwrap()
     }
 
-    /// The axial RoPE rotates each head half, so `head_dim` must be a multiple
-    /// of 4; a `4n+2` head used to fail deep in the forward pass with a shape
-    /// error and is now rejected when the config is parsed.
     #[test]
     fn vision_config_requires_head_dim_multiple_of_four() {
         assert!(VisionConfig::parse(config_json(64).as_bytes()).is_ok());
@@ -971,8 +850,6 @@ mod tests {
         }
     }
 
-    /// The rotation the reference spelling implements: rotate the first and the
-    /// second half of the head separately and concatenate.
     fn reference_rotary(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let half = x.dim(3)? / 2;
         let a = x.narrow(3, 0, half)?;
@@ -994,9 +871,6 @@ mod tests {
         Tensor::cat(&[y0, y1], 3)
     }
 
-    /// The fused `axial_rope` must equal the reference spelling of the axial
-    /// rotation: a split into an x-half and a y-half, each rotated with its own
-    /// frequencies.
     fn rope_equivalence(device: &Device, dtype: DType, tolerance: f32) {
         let cfg = test_config();
         let (batch, seq, heads, dim) = (2, 5, 2, cfg.head_dim);
@@ -1064,7 +938,6 @@ mod tests {
         rope_equivalence(&device, DType::F32, 1e-3);
     }
 
-    /// The tile only partitions the query rows; the result is unchanged.
     #[test]
     fn attention_tile_partition_does_not_change_the_result() {
         let device = Device::Cpu;
@@ -1087,25 +960,19 @@ mod tests {
         }
     }
 
-    /// The pooler plans its slots from the host `(x, y)` and padding flags, not
-    /// from the device tensors.
     #[test]
     fn pool_layout_maps_patches_from_host_metadata() {
-        // One row: six patches along x, a 3-wide pooling kernel -> 2 columns,
-        // slots [0,0,0,1,1,1].
         let positions: Vec<i64> = (0..6i64).flat_map(|x| [x, 0]).collect();
         let layout = pool_layout(&positions, &[0.0; 6], 2, 1, 6, 3).unwrap();
         assert_eq!(layout.slots, vec![0, 0, 0, 1, 1, 1]);
         assert_eq!(layout.selected, vec![0, 1]);
         assert_eq!(layout.tokens_per_row, vec![2]);
 
-        // A padding patch drops out of its slot but the slot stays selected.
         let padding = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         let layout = pool_layout(&positions, &padding, 2, 1, 6, 3).unwrap();
         assert_eq!(layout.slots, vec![0, 0, 0, 1, 1, 2]);
         assert_eq!(layout.tokens_per_row, vec![2]);
 
-        // A patch past the token budget lands in the discard slot.
         let layout = pool_layout(&positions, &[0.0; 6], 1, 1, 6, 3).unwrap();
         assert_eq!(layout.slots, vec![0, 0, 0, 1, 1, 1]);
         assert_eq!(layout.selected, vec![0]);
@@ -1115,7 +982,6 @@ mod tests {
 
     #[test]
     fn pool_layout_rejects_mismatched_host_metadata() {
-        // batch 1 x patches 1 needs 2 positions and 1 padding flag.
         assert!(pool_layout(&[0, 0, 0], &[0.0], 1, 1, 1, 3).is_err());
         assert!(pool_layout(&[0, 0], &[0.0, 0.0], 1, 1, 1, 3).is_err());
         assert!(pool_layout(&[0, 0], &[0.0], 1, 1, 1, 3).is_ok());

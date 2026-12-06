@@ -1,6 +1,3 @@
-//! Learned sparse (SPLADE) encoders: the vector type, the engine contract the
-//! server drives, and the in-process candle engine in [`native`].
-
 pub mod modernbert;
 pub mod native;
 
@@ -10,11 +7,6 @@ use async_trait::async_trait;
 use inl_core::{EngineInfo, InlError, Result};
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// A sparse term-weight vector: `indices` strictly ascending, every weight
-/// finite and greater than zero (a zero weight is the absence of a term).
-///
-/// The invariant is what lets [`SparseVector::dot`] merge two vectors in one
-/// pass and lets a store treat an entry list as an inverted-index posting set.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct SparseVector {
     indices: Vec<u32>,
@@ -22,7 +14,6 @@ pub struct SparseVector {
 }
 
 impl SparseVector {
-    /// Validate and wrap parallel `indices` / `values`.
     pub fn new(indices: Vec<u32>, values: Vec<f32>) -> Result<Self> {
         if indices.len() != values.len() {
             return Err(InlError::Inference(format!(
@@ -45,9 +36,6 @@ impl SparseVector {
         Ok(Self { indices, values })
     }
 
-    /// Build from arbitrary `(index, weight)` pairs: sorts, keeps the largest
-    /// weight of a repeated index, and drops weights that are not finite and
-    /// positive. Never fails; for producers that already compute weights.
     pub fn from_pairs(pairs: impl IntoIterator<Item = (u32, f32)>) -> Self {
         let mut pairs: Vec<(u32, f32)> = pairs
             .into_iter()
@@ -77,15 +65,11 @@ impl SparseVector {
         self.indices.is_empty()
     }
 
-    /// Inner product: the SPLADE relevance score.
     pub fn dot(&self, other: &Self) -> f32 {
         dot_terms(&self.indices, &self.values, &other.indices, &other.values)
     }
 }
 
-/// Inner product of two term lists, each strictly ascending by index. This is
-/// the one scoring loop: [`SparseVector::dot`] and the stores that score rows
-/// straight from their column buffers both run it.
 pub fn dot_terms(
     left_indices: &[u32],
     left_values: &[f32],
@@ -108,12 +92,6 @@ pub fn dot_terms(
     sum
 }
 
-/// The `k` best `(score, id)` pairs of a stream: highest score first, equal
-/// scores toward the smaller id. A score that is not finite and positive never
-/// qualifies, so a row that shares no term with the query is not a hit.
-///
-/// Memory is `O(k)` however many rows are offered, which is what lets a store
-/// score a table batch by batch instead of materializing it.
 pub struct TopK {
     k: usize,
     heap: std::collections::BinaryHeap<std::cmp::Reverse<Ranked>>,
@@ -125,14 +103,11 @@ struct Ranked {
     id: String,
 }
 
-/// `f32` ordered by [`f32::total_cmp`] (scores here are finite, so it is the
-/// usual order).
 #[derive(PartialEq, Eq)]
 struct OrderedScore(u32);
 
 impl OrderedScore {
     fn new(score: f32) -> Self {
-        // Monotonic map from the IEEE bit pattern to an unsigned order.
         let bits = score.to_bits();
         Self(if bits >> 31 == 1 {
             !bits
@@ -155,7 +130,6 @@ impl PartialOrd for OrderedScore {
 }
 
 impl Ord for Ranked {
-    /// Greater is better: a higher score, then the smaller id.
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.score
             .cmp(&other.score)
@@ -177,7 +151,6 @@ impl TopK {
         }
     }
 
-    /// Offer one scored row. Allocates only when the row is kept.
     pub fn offer(&mut self, score: f32, id: &str) {
         if self.k == 0 || !score.is_finite() || score <= 0.0 {
             return;
@@ -201,7 +174,6 @@ impl TopK {
         }));
     }
 
-    /// The kept rows, best first, with their scores.
     pub fn into_sorted(self) -> Vec<(f32, String)> {
         let mut kept: Vec<Ranked> = self.heap.into_iter().map(|entry| entry.0).collect();
         kept.sort_by(|a, b| b.cmp(a));
@@ -231,21 +203,14 @@ impl<'de> Deserialize<'de> for SparseVector {
     }
 }
 
-/// A learned-sparse encoder behind a server or a host.
 #[async_trait]
 pub trait SparseEngine: Send + Sync {
-    /// Load the model (once) and describe it. `dimension` is the number of
-    /// terms in the output space.
     async fn load(&self) -> Result<EngineInfo>;
 
-    /// Tokens per input, as the model would see them before truncation.
     async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>>;
 
-    /// Encode `texts` exactly as given (no query / passage markers added).
     async fn encode(&self, texts: Vec<String>) -> Result<Vec<SparseVector>>;
 
-    /// Release the weights; the next call reloads. True when a model was
-    /// resident.
     async fn unload(&self) -> bool;
 
     fn is_loaded(&self) -> bool;
@@ -267,13 +232,13 @@ mod tests {
     #[test]
     fn new_rejects_every_malformed_shape() {
         for (indices, values) in [
-            (vec![1, 2], vec![1.0]),        // length mismatch
-            (vec![2, 1], vec![1.0, 1.0]),   // descending
-            (vec![1, 1], vec![1.0, 1.0]),   // duplicate
-            (vec![1], vec![0.0]),           // zero weight is not a term
-            (vec![1], vec![-0.5]),          // negative
-            (vec![1], vec![f32::NAN]),      // non-finite
-            (vec![1], vec![f32::INFINITY]), // non-finite
+            (vec![1, 2], vec![1.0]),
+            (vec![2, 1], vec![1.0, 1.0]),
+            (vec![1, 1], vec![1.0, 1.0]),
+            (vec![1], vec![0.0]),
+            (vec![1], vec![-0.5]),
+            (vec![1], vec![f32::NAN]),
+            (vec![1], vec![f32::INFINITY]),
         ] {
             assert!(
                 SparseVector::new(indices.clone(), values.clone()).is_err(),
@@ -361,7 +326,6 @@ mod scoring_tests {
 
     #[test]
     fn top_k_equals_sorting_everything_for_many_random_streams() {
-        // Deterministic LCG: no dev-dependency on rand for one property.
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = move || {
             state = state
@@ -372,7 +336,6 @@ mod scoring_tests {
         for round in 0..200 {
             let rows: Vec<(f32, String)> = (0..(round % 40 + 1))
                 .map(|i| {
-                    // Few distinct scores so ties are common.
                     let score = (next() % 6) as f32 * 0.5;
                     (score, format!("id{:03}", (i * 7 + next() as usize) % 90))
                 })

@@ -1,24 +1,6 @@
-//! `inl`: the im-not-llm daemon and lifecycle CLI.
-//!
-//! * `inl serve`  — run an engine behind loopback HTTP (TEI / OpenAI / sparse
-//!   / multimodal / late-interaction routes), adopting a server already
-//!   running for the same instance.
-//! * `inl health` — print the served instance's `/health` JSON; exit 0 only
-//!   when its status is `ok`.
-//! * `inl stop`   — ask a running server to drain and exit.
-//! * `inl unload` — release a running server's weights without stopping it.
-//! * `inl devices`— list cpu/metal/cuda availability for this build.
-
 #[path = "../engines.rs"]
 mod engines;
 
-/// macOS's system allocator keeps the pages of a large request resident after
-/// they are freed and takes more for the next one: the tokenizer allocates
-/// hundreds of bytes per token, so a 14 MB text adds about 1.2 GB, and four of
-/// them one after another took Qwen3-Embedding-0.6B on Metal from 1.8 GB to
-/// 6.3 GB with only 75 MB live (`malloc_zone_pressure_relief` released none of
-/// it). mimalloc reuses freed pages and, with the purge delay set in `main`,
-/// returns them to the OS.
 #[cfg(target_os = "macos")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -176,15 +158,9 @@ struct DiscoverArgs {
 }
 
 impl DiscoverArgs {
-    /// The running server this command talks to. An explicit `--state-dir`
-    /// names it directly; otherwise it is found by model (and kind, when a
-    /// kind flag narrows it) among the live servers, whatever device / dtype
-    /// they were started with. More than one match is an error that lists
-    /// them, because stopping the wrong server is worse than asking.
     async fn client(&self) -> Result<Option<DaemonClient>> {
         let kinds = match kind_flag(self.sparse, self.multimodal, self.late)? {
             Some(kind) => vec![kind],
-            // Like `serve`: no model and no kind flag is the dense default.
             None if self.model.as_deref().is_none_or(str::is_empty) => vec![EngineKind::Dense],
             None => vec![
                 EngineKind::Dense,
@@ -234,7 +210,6 @@ impl DiscoverArgs {
 
 const NO_SERVER: &str = "inl: no running server found (start one with `inl serve`)";
 
-/// The kind a flag names; `None` when no kind flag is given.
 fn kind_flag(sparse: bool, multimodal: bool, late: bool) -> Result<Option<EngineKind>> {
     match (sparse, multimodal, late) {
         (false, false, false) => Ok(None),
@@ -252,7 +227,6 @@ fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     // SAFETY: called once, single-threaded, with a documented option.
     unsafe {
-        // Return freed pages to the OS at once instead of after a second.
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
     }
     let cli = Cli::parse();
@@ -388,7 +362,6 @@ fn devices() {
         "cuda: {}",
         availability(cfg!(feature = "cuda"), DeviceSpec::Cuda)
     );
-    // Every Apple silicon Mac has a Neural Engine.
     println!(
         "ane: {}",
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -411,7 +384,6 @@ fn tracing_stop(reason: StopReason) {
     tracing::info!(reason = reason.as_str(), "inl serve stopped");
 }
 
-/// SIGTERM or Ctrl-C.
 async fn shutdown_signal() {
     #[cfg(unix)]
     {

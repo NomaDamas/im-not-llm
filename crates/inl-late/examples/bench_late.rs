@@ -1,5 +1,3 @@
-//! Warm encode latency, including tokenization and host output, excluding loading.
-//! cargo run --release -p inl-late --example bench_late -- --device metal --dtype bf16
 use inl_late::{LateEncoder, LateEngine, LateOptions, Task};
 use std::time::Instant;
 

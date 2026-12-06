@@ -1,6 +1,3 @@
-//! Decoded media shared by the image and video paths.
-
-/// A decoded image: tightly packed RGB8, row-major, `data.len() == w * h * 3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RgbImage {
     pub width: u32,

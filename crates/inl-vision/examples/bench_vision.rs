@@ -1,15 +1,3 @@
-//! Throughput of the EmbeddingGemma 2 vision path.
-//!
-//! `cargo run -p inl-vision --release --example bench_vision -- \
-//!      --device metal --dtype f32 --n 16 --size 320x240 --budget 280`
-//!
-//! `--tile N` overrides the tiled-attention query tile (CUDA sweeps it; the
-//! Metal fused path ignores it). It is equivalent to setting
-//! `INL_VISION_ATTENTION_TILE=N`.
-//!
-//! Prints one JSON line with the device, its effective dtype, the number of
-//! images, total seconds and images per second.
-
 use inl_core::engine::{MediaBytes, MultimodalEngine, MultimodalInput};
 use inl_vision::engine::{MultimodalEmbedder, MultimodalOptions};
 use inl_vision::DeviceSpec;
@@ -57,7 +45,6 @@ fn parse_args() -> Args {
     args
 }
 
-/// A deterministic PNG of `width x height`.
 fn synth_png(width: u32, height: u32, seed: u64) -> Vec<u8> {
     let mut image = image::RgbImage::new(width, height);
     let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
@@ -106,7 +93,6 @@ async fn main() {
         })
         .collect();
 
-    // Warm up (kernel selection, allocation).
     embedder.embed(inputs[..1].to_vec()).await.expect("warmup");
 
     let started = Instant::now();

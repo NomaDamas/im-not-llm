@@ -1,22 +1,3 @@
-//! The Gemma 4 audio path used by EmbeddingGemma 2, written against
-//! `transformers` `Gemma4AudioFeatureExtractor` and `Gemma4AudioModel`
-//! (Apache-2.0):
-//!
-//! * decoding: any container `ffmpeg` reads, resampled to 16 kHz mono f32;
-//! * features: semicausal-padded 20 ms Hann frames every 10 ms, a 512-point
-//!   FFT magnitude, 128 HTK mel bins and `ln(mel + 1e-3)`; at most 30 s;
-//! * `audio_tower`: two stride-2 `3 x 3` conv + LayerNorm + ReLU blocks and a
-//!   projection, then conformer layers (half-step feed-forward, local
-//!   attention over the previous `attention_context_left - 1` frames with a
-//!   sinusoidal relative-position term and a `tanh` logit cap, a causal
-//!   depthwise light conv, half-step feed-forward) and `output_proj`;
-//! * `embed_audio`: a weight-free RMSNorm and a projection into the text
-//!   tower's space.
-//!
-//! Every frame of the tower sees only itself and earlier frames, so padding a
-//! clip at the end (to batch it with longer ones) leaves its real rows as
-//! they are; the padding rows are dropped.
-
 use crate::video::{ensure_binary, ffmpeg_binary};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{linear, linear_no_bias, LayerNorm, Linear, VarBuilder};
@@ -26,31 +7,17 @@ use rustfft::FftPlanner;
 use serde::Deserialize;
 use std::process::{Command, Stdio};
 
-/// Sample rate the extractor and tower expect.
 pub const SAMPLE_RATE: usize = 16_000;
-/// Samples per analysis frame (20 ms).
 const FRAME_LENGTH: usize = 320;
-/// Samples between frames (10 ms).
 const HOP_LENGTH: usize = 160;
-/// FFT size: the frame zero-padded to the next power of two.
 const FFT_LENGTH: usize = 512;
-/// Mel bins per frame.
 pub const MEL_BINS: usize = 128;
-/// Added to the mel energies before the log.
 const MEL_FLOOR: f64 = 1e-3;
-/// The extractor truncates a clip at 30 s.
 pub const MAX_SAMPLES: usize = 30 * SAMPLE_RATE;
-/// The extractor pads every clip to a multiple of this many samples.
 const PAD_MULTIPLE: usize = 128;
-/// Additive mask value for keys outside a frame's window or past the clip;
-/// the reference `attention_invalid_logits_value`.
 const MASKED: f32 = -1e9;
-/// Epsilon of the RMSNorms the reference builds with the class default
-/// rather than `rms_norm_eps` (feed-forward and per-layer norms).
 const NORM_EPS: f64 = 1e-6;
 
-/// Decode `bytes` (WAV, MP3, FLAC, ...) to 16 kHz mono f32 samples with
-/// `ffmpeg`, keeping at most [`MAX_SAMPLES`].
 pub fn decode(bytes: &[u8]) -> InlResult<Vec<f32>> {
     let ffmpeg = ffmpeg_binary();
     ensure_binary(&ffmpeg)?;
@@ -81,8 +48,6 @@ pub fn decode(bytes: &[u8]) -> InlResult<Vec<f32>> {
     Ok(samples)
 }
 
-/// Log-mel features of one clip, `[frames, MEL_BINS]` row-major. Frames past
-/// `valid` overlap the end padding: they are zero, and masked in the tower.
 #[derive(Debug, Clone)]
 pub struct AudioFeatures {
     pub data: Vec<f32>,
@@ -91,15 +56,11 @@ pub struct AudioFeatures {
 }
 
 impl AudioFeatures {
-    /// Soft tokens the tower produces for this clip: real rows after the two
-    /// stride-2 subsampling blocks.
     pub fn tokens(&self) -> usize {
         self.valid.div_ceil(2).div_ceil(2)
     }
 }
 
-/// The mel filter bank `[FFT_LENGTH / 2 + 1, MEL_BINS]` (HTK scale, 0 to
-/// 8 kHz, unnormalised triangles), as `transformers` `mel_filter_bank` builds it.
 fn mel_filters() -> Vec<f64> {
     let bins = FFT_LENGTH / 2 + 1;
     let to_mel = |hz: f64| 2595.0 * (1.0 + hz / 700.0).log10();
@@ -121,16 +82,11 @@ fn mel_filters() -> Vec<f64> {
     filters
 }
 
-/// `Gemma4AudioFeatureExtractor` on one 16 kHz clip (already truncated to
-/// [`MAX_SAMPLES`]). Errors when the clip is too short for one frame.
 pub fn log_mel(samples: &[f32]) -> InlResult<AudioFeatures> {
     let samples = &samples[..samples.len().min(MAX_SAMPLES)];
     let padded_len = samples.len().div_ceil(PAD_MULTIPLE) * PAD_MULTIPLE;
-    // Semicausal: half a frame of zeros in front, so frame 0 centres on t = 0.
     let pad_left = FRAME_LENGTH / 2;
     let total = pad_left + padded_len;
-    // Each frame reads `FRAME_LENGTH + 1` samples (the extra one feeds the
-    // unused pre-emphasis), so that is the window `unfold` slides.
     if total < FRAME_LENGTH + 1 {
         return Err(InlError::InvalidInput(format!(
             "the audio is {} samples, too short for one {} ms frame",
@@ -139,7 +95,6 @@ pub fn log_mel(samples: &[f32]) -> InlResult<AudioFeatures> {
         )));
     }
     let frames = (total - (FRAME_LENGTH + 1)) / HOP_LENGTH + 1;
-    // A frame is real when its last sample is.
     let valid = (0..frames)
         .take_while(|&i| i * HOP_LENGTH + FRAME_LENGTH < pad_left + samples.len())
         .count();
@@ -191,7 +146,6 @@ pub fn log_mel(samples: &[f32]) -> InlResult<AudioFeatures> {
     })
 }
 
-/// The checkpoint's `audio_config`.
 #[derive(Deserialize, Debug, Clone)]
 pub struct AudioConfig {
     pub hidden_size: usize,
@@ -216,8 +170,6 @@ struct CheckpointConfig {
 }
 
 impl AudioConfig {
-    /// Parse the `audio_config` block of a checkpoint `config.json`; `None`
-    /// when the checkpoint has no audio tower.
     pub fn parse(bytes: &[u8]) -> InlResult<Option<Self>> {
         let checkpoint: CheckpointConfig = serde_json::from_slice(bytes)
             .map_err(|error| InlError::Inference(format!("config.json audio_config: {error}")))?;
@@ -234,9 +186,6 @@ impl AudioConfig {
                 "unsupported audio config: {what}"
             )))
         };
-        // The blocked attention of the reference reduces to "the previous
-        // `context_left - 1` frames, relative distance `d` embedded at `d`"
-        // only for this geometry.
         if self.attention_context_right != 0
             || self.attention_context_left < 2
             || self.attention_chunk_size + 1 != self.attention_context_left
@@ -256,10 +205,6 @@ impl AudioConfig {
         if self.hidden_act != candle_nn::Activation::Silu {
             return invalid(format!("hidden_act {:?}", self.hidden_act));
         }
-        // The reference sizes `input_proj_linear` as `channels[0] / 4 *
-        // channels[1]`, while the tensor it sees is `MEL_BINS / 4 *
-        // channels[1]` wide: the two agree only when `channels[0]` is the
-        // mel bin count.
         if self.subsampling_conv_channels[0] != MEL_BINS {
             return invalid(format!(
                 "subsampling_conv_channels {:?}",
@@ -273,13 +218,11 @@ impl AudioConfig {
         self.hidden_size / self.num_attention_heads
     }
 
-    /// Keys each frame attends to: itself and the frames before it.
     fn window(&self) -> usize {
         self.attention_context_left - 1
     }
 }
 
-/// `x * (mean(x^2) + eps)^-1/2 (* weight)`, computed in f32.
 struct RmsNorm {
     weight: Tensor,
     eps: f32,
@@ -305,7 +248,6 @@ impl RmsNorm {
     }
 }
 
-/// `Gemma4ClippableLinear`: clamp the input, bias-free linear, clamp the output.
 struct ClippedLinear {
     linear: Linear,
     input: Option<(f32, f32)>,
@@ -344,7 +286,6 @@ impl ClippedLinear {
     }
 }
 
-/// One stride-2 `3 x 3` conv, channel LayerNorm and ReLU.
 struct SubsampleLayer {
     conv: Tensor,
     norm: LayerNorm,
@@ -358,7 +299,6 @@ impl SubsampleLayer {
         })
     }
 
-    /// `[B, C, T, F] -> [B, T', F', C']`.
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let ys = xs.conv2d(&self.conv, 1, 2, 1, 1)?;
         ys.permute((0, 2, 3, 1))?
@@ -395,17 +335,12 @@ impl FeedForward {
     }
 }
 
-/// Local self-attention: frame `t` attends to frames `t - d`, `d < window`,
-/// with logits `q_t . k_{t-d} + q_t . r_d` (`r_d` the projected sinusoid of
-/// `d`), capped by `cap * tanh(x / cap)`.
 struct Attention {
     q: ClippedLinear,
     k: ClippedLinear,
     v: ClippedLinear,
     post: ClippedLinear,
-    /// `[heads, head_dim, window]` relative keys, f32.
     relative_keys: Tensor,
-    /// `[head_dim]` query scale: `head_dim^-1/2 / ln 2 * softplus(per_dim_scale)`, f32.
     query_scale: Tensor,
     key_scale: f64,
     cap: f64,
@@ -426,7 +361,6 @@ impl Attention {
             .permute((1, 2, 0))?
             .contiguous()?;
         let per_dim = vb.get(head_dim, "per_dim_scale")?.to_dtype(DType::F32)?;
-        // softplus(x) = ln(1 + e^x)
         let softplus = (per_dim.exp()? + 1.0)?.log()?;
         let ln2 = std::f64::consts::LN_2;
         let query_scale = softplus.affine((head_dim as f64).powf(-0.5) / ln2, 0.0)?;
@@ -445,8 +379,6 @@ impl Attention {
         })
     }
 
-    /// `[B, H, T, D]` f32 with each frame's `window` predecessors stacked:
-    /// `[B, H, T, window, D]`, slot `d` holding frame `t - d` (zero before 0).
     fn windows(&self, xs: &Tensor, frames: usize) -> Result<Tensor> {
         let padded = xs.pad_with_zeros(2, self.window - 1, 0)?;
         let shifted = (0..self.window)
@@ -455,7 +387,6 @@ impl Attention {
         Tensor::stack(&shifted, 3)
     }
 
-    /// `mask`: `[B, 1, T, window]` additive f32.
     fn forward(&self, xs: &Tensor, mask: &Tensor) -> Result<Tensor> {
         let (batch, frames, _) = xs.dims3()?;
         let split = |t: Tensor| -> Result<Tensor> {
@@ -481,7 +412,6 @@ impl Attention {
                 self.window,
             ))?)?
             .reshape((batch, self.heads, frames, self.window))?;
-        // [B, H, T, D] x [H, D, W] -> [B, H, T, W]
         let position = q.matmul(
             &self
                 .relative_keys
@@ -493,7 +423,6 @@ impl Attention {
             .tanh()?
             .affine(self.cap, 0.0)?;
         let weights = candle_nn::ops::softmax_last_dim(&logits.broadcast_add(mask)?)?;
-        // [BHT, 1, W] x [BHT, W, D] -> [B, H, T, D]
         let out = weights
             .reshape((rows, 1, self.window))?
             .matmul(&values.reshape((rows, self.window, self.head_dim))?)?
@@ -506,11 +435,9 @@ impl Attention {
     }
 }
 
-/// GLU, a causal depthwise conv along time, RMSNorm, SiLU, projection.
 struct LightConv {
     pre_norm: RmsNorm,
     start: ClippedLinear,
-    /// `[kernel, hidden]`: tap `j` multiplies frame `t - (kernel - 1) + j`.
     taps: Tensor,
     conv_norm: RmsNorm,
     end: ClippedLinear,
@@ -589,8 +516,6 @@ impl ConformerLayer {
         })
     }
 
-    // The reference clamps to +-gradient_clipping (1e10) between steps; no
-    // finite activation of this model gets there, so the clamps are omitted.
     fn forward(&self, xs: &Tensor, mask: &Tensor) -> Result<Tensor> {
         let xs = self.feed_forward1.forward(xs)?;
         let attended = self
@@ -603,8 +528,6 @@ impl ConformerLayer {
     }
 }
 
-/// A batch of tower outputs: `hidden` is `[batch, frames, output_proj_dims]`;
-/// row `b` has `valid[b]` real frames, then padding.
 pub struct AudioOutput {
     pub hidden: Tensor,
     pub valid: Vec<usize>,
@@ -624,9 +547,6 @@ pub struct AudioTower {
 }
 
 impl AudioTower {
-    /// Build from a `VarBuilder` rooted at the checkpoint root (it reads
-    /// `audio_tower.*` and `embed_audio.*`). `text_hidden` is the width of a
-    /// row of the text tower's `inputs_embeds`.
     pub fn new(cfg: AudioConfig, text_hidden: usize, vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
         let dtype = vb.dtype();
@@ -638,7 +558,6 @@ impl AudioTower {
         let input_proj =
             linear_no_bias((c0 / 4) * c1, cfg.hidden_size, sub.pp("input_proj_linear"))?;
 
-        // Sinusoids of relative distances 0..window, `[sin..., cos...]`.
         let half = cfg.hidden_size / 2;
         let increment = (10_000f64).ln() / (half.max(2) - 1) as f64;
         let mut table = Vec::with_capacity(cfg.window() * cfg.hidden_size);
@@ -679,8 +598,6 @@ impl AudioTower {
         })
     }
 
-    /// Run the tower over `clips`, padded to the longest. Returns the
-    /// `audio_tower` output (before `embed_audio`).
     pub fn forward(&self, clips: &[&AudioFeatures]) -> Result<AudioOutput> {
         let batch = clips.len();
         let frames = clips.iter().map(|clip| clip.frames).max().unwrap_or(0);
@@ -692,7 +609,6 @@ impl AudioTower {
         let features = Tensor::from_vec(data, (batch, 1, frames, MEL_BINS), &self.device)?
             .to_dtype(self.dtype)?;
 
-        // Conv 0 -> [B, T1, F1, C0]; padding frames are zero going in.
         let ys = self.subsample0.forward(&features)?;
         let frames1 = ys.dim(1)?;
         let valid1: Vec<usize> = clips.iter().map(|clip| clip.valid.div_ceil(2)).collect();
@@ -706,7 +622,6 @@ impl AudioTower {
             .broadcast_mul(&keep1)?
             .permute((0, 3, 1, 2))?
             .contiguous()?;
-        // Conv 1 -> [B, T2, F2, C1] -> [B, T2, F2 * C1]
         let ys = self.subsample1.forward(&ys)?;
         let (_, frames2, bins2, channels2) = ys.dims4()?;
         let mut xs = ys
@@ -733,8 +648,6 @@ impl AudioTower {
         })
     }
 
-    /// `embed_audio`: a weight-free RMSNorm and the projection into the text
-    /// tower's space.
     pub fn embed_audio(&self, hidden: &Tensor) -> Result<Tensor> {
         self.embed_norm
             .forward(hidden)?
@@ -748,15 +661,12 @@ mod tests {
 
     #[test]
     fn frames_and_tokens_follow_the_extractor() {
-        // 3.3 s: padded to 52864 samples -> 330 frames, the last one over the
-        // padding; 329 real frames -> 165 -> 83 tokens.
         let features = log_mel(&vec![0.1f32; 52_800]).unwrap();
         assert_eq!(
             (features.frames, features.valid, features.tokens()),
             (330, 329, 83)
         );
         assert!(features.data[329 * MEL_BINS..].iter().all(|&v| v == 0.0));
-        // 30 s is the cap: longer clips are cut, giving the reference's 750 tokens.
         let features = log_mel(&vec![0.0f32; 31 * SAMPLE_RATE]).unwrap();
         assert_eq!(features.tokens(), 750);
     }
