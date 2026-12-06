@@ -1,9 +1,3 @@
-//! Video goldens: video-only, interleaved text + video, non-default
-//! `video_fps` / `video_max_soft_tokens`, and a 40 s clip past the 32-frame
-//! cap, each against the reference processor's own frame sampling. Needs the
-//! cached checkpoint and an `ffmpeg` + `ffprobe` (on `PATH` or via
-//! `INL_FFMPEG`); skipped cleanly without them.
-
 mod common;
 
 use common::*;
@@ -29,8 +23,6 @@ fn ffprobe() -> String {
         .into_owned()
 }
 
-/// `INL_TEST_DEVICE=cpu|metal|cuda` runs the golden on that device (default
-/// CPU): the reference vectors are CPU f32 outputs of the Hugging Face model.
 fn options(fps: f64, tokens: usize) -> MultimodalOptions {
     let device = std::env::var("INL_TEST_DEVICE").unwrap_or_else(|_| "cpu".to_string());
     MultimodalOptions::default()
@@ -60,14 +52,11 @@ async fn video_embeddings_match_the_reference() {
     }
     let golden = video_golden();
     for case in &golden.cases {
-        // The engine samples the same frame count the reference did.
         let info = probe(&ffprobe(), &fixture_dir().join(&case.video)).unwrap();
         let sampled = sample_indices(&info, case.fps, DEFAULT_MAX_FRAMES).len();
         assert_eq!(sampled, case.frames, "{}: sampled frames", case.name);
     }
 
-    // Cases sharing the default settings run batched together (padding,
-    // mixed sequence lengths); the rest each get their own embedder.
     let defaults: Vec<&VideoCase> = golden
         .cases
         .iter()

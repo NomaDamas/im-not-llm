@@ -1,20 +1,3 @@
-//! A `#[cfg(test)]`-free fake engine driven by the real server library, for
-//! manual end-to-end checks:
-//!
-//! ```text
-//! cargo run --example fake_server            # serve (wait for Ctrl-C)
-//! curl http://127.0.0.1:$PORT/health
-//! curl -s http://127.0.0.1:$PORT/embed -H 'content-type: application/json' \
-//!      -d '{"inputs":["hello"]}'
-//! curl -s http://127.0.0.1:$PORT/embed_multimodal -H 'content-type: application/json' \
-//!      -d '{"inputs":[{"text":"a photo","images":["AQIDBA=="]}]}'
-//! cargo run --example fake_server -- stop   # shut it down via DaemonClient
-//! ```
-//!
-//! The state directory is `$INL_FAKE_STATE_DIR` (default
-//! `target/fake-server`), so the `stop`/`health`/`unload` invocations find the
-//! running instance's discovery files.
-
 use async_trait::async_trait;
 use inl_core::{EngineInfo, Modality, MultimodalEngine, MultimodalInput, Result};
 use inl_server::{
@@ -26,7 +9,6 @@ use std::sync::Arc;
 
 const MODEL: &str = "fake/multimodal-1";
 
-/// Embeds each input as `[text length, media count, 1.0]`.
 struct FakeMultimodal;
 
 #[async_trait]

@@ -1,10 +1,3 @@
-//! Live parity of `OrtSparseEncoder` against the candle `inl-sparse` encoder
-//! on the REAL `nlpai-lab/KURE-Sparse-nano` checkpoint (fp32, CPU).
-//!
-//! Needs the exported graphs (`scripts/ort/export_modernbert_splade_onnx.py`)
-//! in `INL_ORT_MODEL_DIR` and the model in the Hugging Face cache:
-//! `INL_ORT_MODEL_DIR=/tmp/kure-ort cargo test --release -p inl-ort --test ort_live -- --ignored --nocapture`
-
 use inl_ort::{OrtDevice, OrtPrecision, OrtSparseEncoder, OrtSparseOptions};
 use inl_sparse::{SparseEncoder, SparseOptions, SparseVector};
 

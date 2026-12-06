@@ -1,21 +1,9 @@
-//! Long-lived handle on the native embedder for hosts that keep the model
-//! resident inside their own process.
-//!
-//! It adds the lifecycle a one-shot CLI run never needs: explicit unload,
-//! idle unload, and a disposed state. Inference itself is
-//! [`TextEmbedder`], so batching, the padded-token cap, the prefixes and the
-//! per-batch deadline are exactly those the embedder uses.
-
 use crate::native::{TextEmbedder, TextIdentity, TextOptions};
 use inl_core::{InlError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Fires a callback once the embedder has been idle for a fixed time.
-///
-/// Every operation holds an [`Activity`] guard. When the last guard drops, a
-/// timer starts; it fires only if nothing began in the meantime.
 struct IdleTimer {
     idle: Duration,
     state: Arc<Mutex<IdleState>>,
@@ -25,7 +13,6 @@ struct IdleTimer {
 #[derive(Default)]
 struct IdleState {
     in_flight: usize,
-    /// Bumped on every begin/end so a superseded timer can tell it is stale.
     generation: u64,
 }
 
@@ -96,10 +83,6 @@ pub struct TextSession {
 }
 
 impl TextSession {
-    /// Build a session from [`TextOptions`]. The model is not loaded until the
-    /// first call that needs it. `idle_unload` releases the model after that
-    /// long without an embed call; `None` keeps it resident until
-    /// [`unload`](Self::unload) or [`dispose`](Self::dispose).
     pub fn new(options: TextOptions, idle_unload: Option<Duration>) -> Result<Self> {
         if idle_unload == Some(Duration::ZERO) {
             return Err(InlError::Config(
@@ -140,19 +123,16 @@ impl TextSession {
         self.embedder.identity().await
     }
 
-    /// Embed passages (the passage prefix is applied).
     pub async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let _activity = self.activity()?;
         self.embedder.embed(texts).await
     }
 
-    /// Embed a search query (the query prefix is applied).
     pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>> {
         let _activity = self.activity()?;
         self.embedder.embed_query(text).await
     }
 
-    /// Release the model now; the next embed reloads it.
     pub async fn unload(&self) -> bool {
         self.embedder.unload().await
     }
@@ -161,7 +141,6 @@ impl TextSession {
         self.embedder.is_loaded()
     }
 
-    /// Release the model and refuse every later call.
     pub async fn dispose(&self) {
         self.disposed.store(true, Ordering::Release);
         self.embedder.unload().await;
@@ -193,8 +172,6 @@ mod tests {
         }
     }
 
-    /// Advance the paused clock, letting timer tasks register their sleep
-    /// before the jump and observe it after.
     async fn advance(by: Duration) {
         settle().await;
         tokio::time::advance(by).await;

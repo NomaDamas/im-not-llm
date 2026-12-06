@@ -1,64 +1,34 @@
-//! Metal kernels for the Qwen3.5 gated-delta-net block: the chunked delta rule's triangular inverse,
-//! the depthwise causal convolution in front of it, the per-token (recurrent) form of the rule for
-//! short sequences, and the gated RMSNorm that follows the rule - one fused kernel each over
-//! `late.metal`.
-//!
-//! One [`Kernels`] is built per model (per device) from the model dtype: it keeps that dtype's conv,
-//! recurrent and gated-norm pipelines (`ComputePipeline` is a ref-counted Metal handle) plus the
-//! always-f32 inverse, and the ops below clone the pipeline they need and reject a tensor of another
-//! dtype. Arithmetic runs in `MTLMathModeSafe`: no product, sum or conversion is contracted or
-//! reassociated, so every operation rounds in the tensor's dtype, exactly like the un-fused candle op
-//! sequence with its one kernel per op; math *functions* keep candle's default `metal::fast` tables.
-//! Deps, `cfg(target_os = "macos")` only: `candle-metal-kernels 0.11.1`, `objc2-metal 0.3.2`,
-//! `objc2 0.6.3` (so this file also compiles where those crates are absent).
-
 #[cfg(target_os = "macos")]
 use candle_core::{CpuStorage, CustomOp1, CustomOp2, CustomOp3, Layout, MetalStorage, Shape};
 use candle_core::{DType, Device, Error, Result, Tensor};
 #[cfg(target_os = "macos")]
 use candle_metal_kernels::metal::{ComputePipeline, Library};
 
-/// Largest side the inverse kernel's threadgroup tile holds: the model's chunk size. `late.metal`'s
-/// `LATE_MAX_SIZE` must match.
 #[cfg(target_os = "macos")]
 const MAX_SIZE: usize = 64;
 
-/// Largest key/value dimension the recurrent kernel's staged rows and per-column state hold.
-/// `late.metal`'s `LATE_MAX_DIM` must match.
 #[cfg(target_os = "macos")]
 const MAX_DIM: usize = 128;
 
-/// `late.metal`, embedded so the crate needs no build script or resource path.
 #[cfg(target_os = "macos")]
 const SOURCE: &str = include_str!("late.metal");
 
-/// `late.metal`'s always-f32 inverse kernel; the other pipelines come from the model dtype.
 #[cfg(target_os = "macos")]
 const INVERSE_KERNEL: &str = "unit_lower_inverse_f32";
 
-/// The compiled `late.metal` pipelines of one Metal device for one model dtype. Build once per model
-/// with [`Kernels::new`] and share.
 #[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub(super) struct Kernels {
-    /// Held so the compiled functions outlive the pipelines built from them.
     _library: Library,
-    /// The dtype the conv, recurrent and gated-norm pipelines were compiled for; the ops reject a
-    /// tensor of another dtype. The inverse pipeline is always f32.
     dtype: DType,
-    /// The inverse (f32), then the conv, the recurrent rule and the gated norm of `dtype`.
     pipelines: [ComputePipeline; 4],
 }
 
-/// Without Metal there is nothing to build; the type still exists so callers need no `cfg`.
 #[cfg(not(target_os = "macos"))]
 #[derive(Clone)]
 pub(super) struct Kernels;
 
 impl Kernels {
-    /// Compiles `late.metal` for `device` and builds the four pipelines of `dtype` (`f32`, `f16` or
-    /// `bf16`). Metal compile errors, and a dtype the source cannot instantiate, propagate here rather
-    /// than on first use.
     pub(super) fn new(device: &Device, dtype: DType) -> Result<Self> {
         if !device.is_metal() {
             return Err(Error::msg("late metal kernels: `device` is not Metal"));
@@ -92,8 +62,6 @@ impl Kernels {
     }
 }
 
-/// `X = (I + A)^-1` for strictly lower-triangular `A: [N, size, size]` on a Metal tensor: f32,
-/// contiguous, `size` a power of two up to [`MAX_SIZE`] (the chunk the caller is working on).
 pub(super) fn unit_lower_inverse(a: &Tensor, size: usize, kernels: &Kernels) -> Result<Tensor> {
     if !a.device().is_metal() {
         return Err(Error::msg("unit_lower_inverse: Metal-only"));
@@ -116,9 +84,6 @@ pub(super) fn unit_lower_inverse(a: &Tensor, size: usize, kernels: &Kernels) -> 
     return Err(Error::msg("unit_lower_inverse: Metal is macOS only"));
 }
 
-/// `silu(conv1d(xs))` with left zero padding, cut to the input length, on Metal. `xs` is `[B, T, C]` in
-/// any layout (it is read through its strides) and `weights` is `[C, K]` (made contiguous); both must be
-/// the model dtype the kernels were built for, and the result is `[B, T, C]` in that dtype.
 pub(super) fn causal_conv(xs: &Tensor, weights: &Tensor, kernels: &Kernels) -> Result<Tensor> {
     if !xs.device().is_metal() {
         return Err(Error::msg("causal_conv: Metal-only"));
@@ -142,12 +107,7 @@ pub(super) fn causal_conv(xs: &Tensor, weights: &Tensor, kernels: &Kernels) -> R
     return Err(Error::msg("causal_conv: Metal is macOS only"));
 }
 
-/// The per-token gated delta rule over the convolution's `q`/`k`/`v`. `mixed` is
-/// `[B, T, 2*nk*dk + nv*dv]` in the model dtype (the channel split of `qwen3_5.rs`, `nk`-headed `q`/`k`
-/// repeated to `nv` as `head / (nv / nk)`), `g` and `beta` are f32 `[B, T, nv]`, and the result is f32
-/// `[B, T, nv, dv]`. For the short sequences the caller routes here instead of the chunked form;
-/// `nv` must be a multiple of `nk`, `dk`/`dv` at most `MAX_DIM`.
-#[allow(clippy::too_many_arguments)] // the reference's own signature
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recurrent_delta(
     mixed: &Tensor,
     g: &Tensor,
@@ -187,10 +147,6 @@ pub(super) fn recurrent_delta(
     return Err(Error::msg("recurrent_delta: Metal is macOS only"));
 }
 
-/// The gated RMSNorm `qwen3_5.rs` applies after the delta rule, in one Metal op. `core` is the rule's
-/// output already cast to the model dtype and `z` the `in_proj_z` output, both `[B, T, nv, dv]`
-/// contiguous in the model dtype; `weight` is `[dv]` in that dtype; `eps` is added to the variance
-/// before the square root. The result is the model dtype `[B, T, nv, dv]`.
 pub(super) fn gated_norm(
     core: &Tensor,
     z: &Tensor,
@@ -224,8 +180,6 @@ pub(super) fn gated_norm(
     return Err(Error::msg("gated_norm: Metal is macOS only"));
 }
 
-/// Compiles `late.metal` and builds the pipelines of `suffix` (`"f32"`, `"f16"` or `"bf16"`): the
-/// always-f32 inverse, then the conv, the recurrent rule and the gated norm.
 #[cfg(target_os = "macos")]
 #[allow(deprecated)]
 fn compile(
@@ -243,7 +197,6 @@ fn compile(
         options.setMathMode(MTLMathMode::Safe);
         options.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Fast);
     } else {
-        // The pre-`mathMode` spelling of the same choice: `NO` is IEEE-strict.
         options.setFastMathEnabled(false);
     }
     let library: Library = device
@@ -268,7 +221,6 @@ fn compile(
     Ok((library, pipelines))
 }
 
-/// Unary op carrying its pipeline, cloned from [`Kernels`], and the chunk size.
 #[cfg(target_os = "macos")]
 struct UnitLowerInverse {
     pipeline: ComputePipeline,
@@ -315,9 +267,6 @@ impl CustomOp1 for UnitLowerInverse {
             .with_size_for(count, DType::F32)
             .with_label("unit_lower_inverse")
             .build()?;
-        // One threadgroup per matrix, one thread per column. `Input`/`Output` register the
-        // read-after-write hazard; the guard released below only unlocks candle's encoder, which stays
-        // open on the shared command buffer, so `device` can move into the storage afterwards.
         {
             let encoder = device.command_encoder()?;
             let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -345,7 +294,6 @@ impl CustomOp1 for UnitLowerInverse {
     }
 }
 
-/// Binary op carrying its pipeline, cloned from [`Kernels`].
 #[cfg(target_os = "macos")]
 struct CausalConv {
     pipeline: ComputePipeline,
@@ -440,7 +388,6 @@ impl CustomOp2 for CausalConv {
                     stride_c
                 )
             );
-            // One thread per output element, capped at the pipeline's limit.
             let width = self
                 .pipeline
                 .max_total_threads_per_threadgroup()
@@ -463,7 +410,6 @@ impl CustomOp2 for CausalConv {
     }
 }
 
-/// Ternary op carrying its pipeline (cloned from [`Kernels`]) and the head layout.
 #[cfg(target_os = "macos")]
 struct RecurrentDelta {
     pipeline: ComputePipeline,
@@ -611,7 +557,6 @@ impl CustomOp3 for RecurrentDelta {
     }
 }
 
-/// Ternary op carrying its pipeline (cloned from [`Kernels`]) and the variance epsilon.
 #[cfg(target_os = "macos")]
 struct GatedNorm {
     pipeline: ComputePipeline,
@@ -701,8 +646,6 @@ impl CustomOp3 for GatedNorm {
             .with_size_for(count, dtype)
             .with_label("gated_norm")
             .build()?;
-        // One threadgroup per row, one element per thread: `dv` threads rounded up to a power of two
-        // and to one full SIMD group so `simd_sum` is defined.
         let width = dv.next_power_of_two().max(32);
         {
             let encoder = device.command_encoder()?;
@@ -737,7 +680,6 @@ impl CustomOp3 for GatedNorm {
 mod tests {
     use super::*;
 
-    /// Deterministic values in `[-0.5, 0.5)`.
     fn pseudo(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         (0..len)
@@ -748,7 +690,6 @@ mod tests {
             .collect()
     }
 
-    /// Strictly lower `[n, s, s]`, scaled so `(I + A)^-1` stays O(1).
     fn strictly_lower(device: &Device, n: usize, s: usize, seed: u32) -> Tensor {
         let mut values = pseudo(n * s * s, seed);
         for m in 0..n {
@@ -769,7 +710,6 @@ mod tests {
         .unwrap()
     }
 
-    /// `(I + A) X == I` to `1e-4`, with a unit diagonal and an exact zero above it.
     fn check_inverse(a: &Tensor, kernels: &Kernels, n: usize, s: usize) {
         let x = unit_lower_inverse(a, s, kernels).unwrap();
         assert_eq!(x.dims3().unwrap(), (n, s, s));
@@ -810,14 +750,11 @@ mod tests {
     fn inverse_is_the_unit_lower_inverse() {
         let Ok(device) = Device::new_metal(0) else {
             return;
-        }; // no Metal device on this machine
+        };
         let kernels = Kernels::new(&device, DType::F32).unwrap();
         let n = 3;
         for s in [1usize, 2, 8, 16, 64] {
             check_inverse(&strictly_lower(&device, n, s, 9), &kernels, n, s);
-            // The same system inside a larger buffer, addressed by `narrow`: a contiguous layout with a
-            // non-zero start offset, which the kernel has to honour (candle keeps a contiguous view's
-            // offset).
             let whole = strictly_lower(&device, n + 2, s, 11);
             let view = whole.narrow(0, 1, n).unwrap();
             assert!(view.is_contiguous());
@@ -825,8 +762,6 @@ mod tests {
         }
     }
 
-    /// `qwen3_5.rs`'s unfused sequence: left zero pad, one multiply and one add per tap, then `silu`,
-    /// all in the tensor's dtype.
     fn unfused(xs: &Tensor, weights: &Tensor) -> Tensor {
         let (_, t, channels) = xs.dims3().unwrap();
         let taps = weights.dim(1).unwrap();
@@ -854,18 +789,14 @@ mod tests {
     fn conv_matches_the_unfused_path() {
         let Ok(device) = Device::new_metal(0) else {
             return;
-        }; // no Metal device on this machine
+        };
         let (b, channels) = (2, 3);
-        // f32 agrees to well under its own rounding; f16/bf16 can differ by a few units in the last
-        // place, which is where `silu`'s `exp` sits. The tap sums themselves round identically (same
-        // order, same dtype).
         for (dtype, tolerance) in [
             (DType::F32, 1e-5f32),
             (DType::F16, 5e-3),
             (DType::BF16, 3e-2),
         ] {
             let kernels = Kernels::new(&device, dtype).unwrap();
-            // `t < k` is all padding on the left, then `t == k` and `t > k`.
             for (t, taps) in [
                 (1usize, 4usize),
                 (2, 4),
@@ -885,7 +816,6 @@ mod tests {
                         .unwrap()
                         .to_dtype(dtype)
                         .unwrap();
-                // `[B, C, T]` transposed to `[B, T, C]`: non-contiguous input, read through its strides.
                 let strided =
                     Tensor::from_vec(pseudo(b * t * channels, 5), (b, channels, t), &device)
                         .unwrap()
@@ -920,9 +850,7 @@ mod tests {
         }
     }
 
-    /// The per-token recurrence of the reference, whole batch, on the CPU: `q`, `k` and `v` are the
-    /// channel blocks of `mixed` and `kh = h / (nv / nk)`.
-    #[allow(clippy::too_many_arguments)] // the reference's own shape
+    #[allow(clippy::too_many_arguments)]
     fn cpu_recurrent(
         mixed: &[f32],
         g: &[f32],
@@ -974,7 +902,7 @@ mod tests {
     fn recurrent_delta_matches_the_cpu_recurrence() {
         let Ok(device) = Device::new_metal(0) else {
             return;
-        }; // no Metal device on this machine
+        };
         let (b, nk, nv) = (2, 2, 4);
         for (t, dk, dv) in [
             (1usize, 8usize, 6usize),
@@ -985,7 +913,6 @@ mod tests {
         ] {
             let channels = 2 * nk * dk + nv * dv;
             let mixed = pseudo(b * t * channels, 21);
-            // Decays in (-0.3, 0] and betas in [0, 1), as the model produces them.
             let g: Vec<f32> = pseudo(b * t * nv, 22)
                 .iter()
                 .map(|x| -0.3 * (x + 0.5))
@@ -1031,7 +958,6 @@ mod tests {
         }
     }
 
-    /// The gated RMSNorm as the full op sequence of `qwen3_5.rs`, on the same device.
     fn gated_norm_ops(
         core: &Tensor,
         z: &Tensor,
@@ -1060,13 +986,9 @@ mod tests {
     fn gated_norm_matches_the_op_sequence() {
         let Ok(device) = Device::new_metal(0) else {
             return;
-        }; // no Metal device on this machine
+        };
         let eps = 1e-6f64;
         let (b, t, nv) = (2, 3, 2);
-        // f32 agrees to well under its own rounding. For f16/bf16 the variance reduction order differs
-        // from candle's (SIMD groups here, blocks there), so a value parked on a rounding boundary can
-        // move one unit in the last place of the dtype and the three dtype roundings follow it; the
-        // tolerance is a couple of those units.
         for dv in [8usize, 128] {
             let core =
                 Tensor::from_vec(pseudo(b * t * nv * dv, 31), (b, t, nv, dv), &device).unwrap();

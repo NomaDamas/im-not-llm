@@ -1,37 +1,3 @@
-//! `inl serve`: one resident native engine shared over loopback HTTP.
-//!
-//! Protocols:
-//! * TEI: `POST /embed` `{ "inputs", "truncate"? }` -> `[[f32]]`
-//! * OpenAI: `POST /v1/embeddings` `{ "model", "input" }` -> `{ "data", ... }`
-//! * TEI sparse: `POST /embed_sparse` `{ "inputs" }` -> `[[{index,value}]]`
-//! * multimodal: `POST /embed_multimodal` `{ "inputs": [...] }` ->
-//!   `{ "embeddings": [[f32]], "model", "dimensions" }`
-//! * `GET /health`: model, device, build and liveness.
-//!
-//! A server runs one engine, reported by `/health` as its `kind`:
-//! * `dense` serves `/embed` and `/v1/embeddings`;
-//! * `sparse` (a learned-sparse SPLADE encoder) serves `/embed_sparse`;
-//! * `multimodal` serves `/embed_multimodal`, `/v1/embeddings` (items may be
-//!   media) and `/embed` (text only);
-//! * `late` (a late-interaction multi-vector encoder) serves `/embed`
-//!   `{ "model"?, "dimensions"?, "inputs": [{ "kind", "role", "value" }] }` ->
-//!   `{ "model", "dimensions", "embeddings": [[[f32]]] }` (one vector per
-//!   token, the ClawGallery VDR protocol).
-//!
-//! A server that does not serve a route answers 404 there.
-//!
-//! Both text protocols accept an `input_type: "query" | "passage"` extension
-//! that applies the configured prefix; without it the text is embedded as
-//! sent.
-//!
-//! The server is unauthenticated, so it only binds loopback addresses. A
-//! state directory per model instance holds a `lock` (held for the server's
-//! lifetime) and `pid` / `host` / `port` files; a second `start` that finds
-//! the lock taken adopts the running server instead of loading another copy
-//! of the model. The `lock`-guarded `POST /admin/unload` and
-//! `POST /admin/shutdown` routes back the out-of-process lifecycle API in
-//! [`DaemonClient`].
-
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -63,60 +29,34 @@ use tokio::time::Instant;
 #[cfg(test)]
 mod tests;
 
-/// Default for `--max-inputs`: inputs accepted in one request. The batch
-/// planner splits a request into forward passes, so this only bounds how
-/// long one request can occupy the model.
 pub const DEFAULT_MAX_INPUTS: usize = 512;
 
-/// Default for `--max-request-bytes` (32 MiB).
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
-/// Request bodies in flight (being read, parsed or embedded) may hold at most
-/// this many times `--max-request-bytes` between them. A body costs several
-/// times its size while it is parsed, so without a bound a burst of large
-/// requests grows memory with the number of connections; with it the surplus
-/// requests wait unread on their sockets.
 const BODY_BUDGET_FACTOR: usize = 4;
 
-/// The body budget is counted in units of this many bytes (a semaphore counts
-/// in `u32`).
 const BODY_BUDGET_UNIT: usize = 1024;
 
-/// A request body that sends nothing for this long is dropped, so a stalled
-/// upload cannot hold body budget for ever.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bodies declared at most `--max-request-bytes` / this many bytes skip the
-/// body budget: parsing them amplifies little, and a short query should not
-/// wait behind large uploads.
 const BODY_BUDGET_EXEMPT_DIVISOR: usize = 128;
 
-/// Default for `--idle-timeout` in seconds: 0, serve until stopped. A daemon that models are managed through
-/// has to stay up for the tools that find it by its discovery files; one that exits after five quiet minutes
-/// leaves their configuration pointing at nothing. Pass a number of seconds to free the model when idle.
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 0;
 
-/// The idle timeout a number of seconds stands for: `0` is no timeout.
 pub fn idle_timeout_from_seconds(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-/// File in the state directory that remembers the port the instance served on. Unlike `port` it survives a stop
-/// (and a crash), so the instance comes back on the same port and anything that recorded the URL stays valid.
 const PREFERRED_PORT_FILE: &str = "preferred_port";
 
-/// How long a second `start` waits for a server that holds the lock (and
-/// may still be loading or downloading the model) to answer `/health`.
 const ADOPT_WAIT: Duration = Duration::from_secs(600);
 
-/// How long a stopping server waits for in-flight requests.
 const DRAIN_WAIT: Duration = Duration::from_secs(30);
 
 const STATUS_LOADING: &str = "loading";
 const STATUS_OK: &str = "ok";
 const STATUS_STOPPING: &str = "stopping";
 
-/// Which engine a server (or a discovery entry) runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum EngineKind {
     #[default]
@@ -137,9 +77,6 @@ impl EngineKind {
     }
 }
 
-/// The engine behind one server. Dense, learned-sparse, multimodal and
-/// late-interaction engines are driven through this one enum so a server's
-/// shape is decided at start.
 #[derive(Clone)]
 pub enum Engine {
     Dense(Arc<dyn DenseEngine>),
@@ -230,7 +167,6 @@ impl Engine {
         }
     }
 
-    /// Release the weights; the next request reloads.
     pub async fn unload(&self) -> bool {
         match self {
             Self::Dense(engine) => engine.unload().await,
@@ -250,20 +186,12 @@ impl Engine {
     }
 }
 
-/// Everything that changes which model instance a state directory belongs to.
-/// Prefixes and batching knobs are excluded: callers send prefixed text, and
-/// batching does not change results beyond left-padding noise.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstanceKey {
-    /// Hub repo id or local directory, without a provider prefix.
     pub model: String,
-    /// `auto`, `cpu`, `metal` or `cuda`; `None` is `auto`.
     pub device: Option<String>,
-    /// `auto`, `f32`, `f16` or `bf16`; `None` is `auto`.
     pub dtype: Option<String>,
-    /// `auto`, `eager`, `tiled` or `fused`; `None` is `auto`.
     pub attention: Option<String>,
-    /// Context length in tokens; `None` is the engine's default.
     pub max_length: Option<usize>,
     pub kind: EngineKind,
 }
@@ -285,27 +213,21 @@ impl Default for InstanceKey {
 pub struct ServeOptions {
     pub host: IpAddr,
     pub port: u16,
-    /// `None` serves until stopped.
     pub idle_timeout: Option<Duration>,
     pub max_inputs: usize,
     pub max_request_bytes: usize,
-    /// Directory for `lock`, `pid`, `host` and `port`.
     pub state_dir: PathBuf,
-    /// Identity of the model configuration; see [`instance_key`].
     pub instance: String,
     pub query_prefix: Option<String>,
     pub passage_prefix: Option<String>,
 }
 
-/// Build capabilities of this binary, surfaced by `/health`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BuildInfo {
     pub version: String,
-    /// Enabled accel features: `cuda`, `metal`, `accelerate`, `mkl`.
     pub features: Vec<String>,
 }
 
-/// What this build can do, computed from compile-time cfg.
 pub fn build_info() -> BuildInfo {
     let mut features = Vec::new();
     if cfg!(feature = "cuda") {
@@ -330,12 +252,9 @@ fn dense_kind() -> String {
     EngineKind::Dense.as_str().to_string()
 }
 
-/// `GET /health` body; also what an adopting process reports.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Health {
-    /// `loading`, `ok` or `stopping`.
     pub status: String,
-    /// `dense`, `sparse`, `multimodal` or `late`.
     #[serde(default = "dense_kind")]
     pub kind: String,
     pub model_id: String,
@@ -344,7 +263,6 @@ pub struct Health {
     pub device: String,
     pub attention: String,
     pub max_length: usize,
-    /// Which inputs the engine accepts, as `text`/`image`/`video`/`audio`.
     #[serde(default)]
     pub modalities: Vec<String>,
     pub max_inputs: usize,
@@ -361,7 +279,6 @@ pub struct Health {
 }
 
 impl Health {
-    /// True when the server is ready to answer embedding requests.
     pub fn is_ready(&self) -> bool {
         self.status == STATUS_OK
     }
@@ -369,12 +286,8 @@ impl Health {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
-    /// SIGTERM / Ctrl-C, the caller's stop future, or `/admin/shutdown`.
     Signal,
-    /// No embedding request for the idle timeout.
     Idle,
-    /// A forward pass exceeded its deadline; its thread cannot be
-    /// cancelled, so the process must exit to free the model.
     Wedged,
 }
 
@@ -387,8 +300,6 @@ impl StopReason {
         }
     }
 
-    /// Process exit code for this stop: a wedged model exits like an embedder
-    /// timeout ([`InlError::Timeout`]).
     pub fn exit_code(self) -> i32 {
         match self {
             Self::Signal | Self::Idle => 0,
@@ -397,12 +308,9 @@ impl StopReason {
     }
 }
 
-/// Both variants are built once per process, so the size gap costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub enum Started {
-    /// This process loaded the model and owns the listener.
     Serving(Server),
-    /// Another process already serves this instance.
     Adopted(Health),
 }
 
@@ -431,14 +339,11 @@ struct AppState {
     requests_total: AtomicU64,
     in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
-    /// One token count at a time: tokenizing a very long input allocates
-    /// hundreds of bytes per token, so concurrent counts multiply that.
     count_lane: tokio::sync::Mutex<()>,
     wedged: tokio::sync::Notify,
     shutdown: tokio::sync::Notify,
 }
 
-/// Lock plus the discovery files; removed when the server stops.
 struct StateFiles {
     dir: PathBuf,
     _lock: LockFile,
@@ -462,7 +367,6 @@ impl StateFiles {
     fn publish(&self, health: &Health) -> Result<()> {
         write_atomic(&self.dir.join("pid"), &health.pid.to_string())?;
         write_atomic(&self.dir.join("host"), &health.host)?;
-        // Last: a reader that sees `port` sees the other files too.
         write_atomic(&self.dir.join("port"), &health.port.to_string())
     }
 
@@ -473,8 +377,6 @@ impl StateFiles {
     }
 }
 
-/// Write `content` to `path` atomically (temp file in the same directory,
-/// then rename), so a reader never sees a half-written discovery file.
 fn write_atomic(path: &Path, content: &str) -> Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let name = path
@@ -487,7 +389,6 @@ fn write_atomic(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Accept only loopback addresses: the server has no authentication.
 pub fn parse_loopback_host(value: &str) -> Result<IpAddr> {
     let ip = if value.eq_ignore_ascii_case("localhost") {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -507,8 +408,6 @@ pub fn parse_loopback_host(value: &str) -> Result<IpAddr> {
     Ok(ip)
 }
 
-/// Identity of a served model: everything that changes the vectors the engine
-/// produces. A stable name prefix plus a short digest of the material.
 pub fn instance_key(key: &InstanceKey) -> Result<String> {
     let model = key.model.trim();
     if model.is_empty() {
@@ -547,14 +446,10 @@ pub fn instance_key(key: &InstanceKey) -> Result<String> {
     Ok(format!("{name}{infix}-{}", &digest[..12]))
 }
 
-/// Default state directory for an instance:
-/// `~/.cache/im-not-llm/serve/<instance>` (`%LOCALAPPDATA%\im-not-llm\serve`
-/// on Windows).
 pub fn default_state_dir(instance: &str) -> PathBuf {
     cache_root().join("serve").join(instance)
 }
 
-/// A live server found under a serve root.
 #[derive(Debug, Clone)]
 pub struct FoundInstance {
     pub instance: String,
@@ -562,12 +457,6 @@ pub struct FoundInstance {
     pub health: Health,
 }
 
-/// Servers under `serve_root` (`<cache_root>/serve`) that serve `model` as
-/// `kind` and answer `/health`, whatever device / dtype / attention they were
-/// started with. Lifecycle commands use this so they need not repeat every
-/// serve flag. A directory is a candidate only by name; what decides is the
-/// answering server's own `kind` and `model_id`, so a stale directory left by a
-/// crashed server (nothing listens) is skipped.
 pub async fn find_instances(
     serve_root: &Path,
     model: &str,
@@ -600,12 +489,6 @@ pub async fn find_instances(
     found
 }
 
-/// HTTP client for talking to an `inl serve` on this machine.
-///
-/// The server is loopback plain HTTP, so TLS never runs; building the client
-/// without the platform root-certificate store skips what would otherwise be
-/// the dominant cost of every CLI start (reading the system keychain took
-/// ~90 ms on macOS). Proxies are bypassed because the peer is local.
 pub fn loopback_client(timeout: Duration) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(timeout)
@@ -615,8 +498,6 @@ pub fn loopback_client(timeout: Duration) -> Option<reqwest::Client> {
         .ok()
 }
 
-/// Read `port`/`host` in `state_dir` and return the server's health when it
-/// answers as `instance`.
 pub async fn probe(state_dir: &Path, instance: &str) -> Option<Health> {
     DaemonClient::discover(state_dir, instance)?.probe().await
 }
@@ -625,18 +506,14 @@ fn base_url(addr: SocketAddr) -> String {
     format!("http://{addr}")
 }
 
-/// Become the server for `options.instance`, or adopt the one that already
-/// is. Loads the model only in the first case.
 pub async fn start(engine: Arc<dyn DenseEngine>, options: ServeOptions) -> Result<Started> {
     start_engine(Engine::dense(engine), options).await
 }
 
-/// Like [`start`], for a sparse (SPLADE) engine: serves `POST /embed_sparse`.
 pub async fn start_sparse(engine: Arc<dyn SparseEngine>, options: ServeOptions) -> Result<Started> {
     start_engine(Engine::sparse(engine), options).await
 }
 
-/// Like [`start`], for a multimodal engine: serves `POST /embed_multimodal`.
 pub async fn start_multimodal(
     engine: Arc<dyn MultimodalEngine>,
     options: ServeOptions,
@@ -644,8 +521,6 @@ pub async fn start_multimodal(
     start_engine(Engine::multimodal(engine), options).await
 }
 
-/// Like [`start`], for a late-interaction engine: serves the multi-vector
-/// `POST /embed`.
 pub async fn start_late(engine: Arc<dyn LateEngine>, options: ServeOptions) -> Result<Started> {
     start_engine(Engine::late(engine), options).await
 }
@@ -661,7 +536,6 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         dir: options.state_dir.clone(),
         _lock: lock,
     };
-    // Whatever a dead owner left behind is stale now.
     files.remove();
 
     let kind = engine.kind();
@@ -689,7 +563,6 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         wedged: tokio::sync::Notify::new(),
         shutdown: tokio::sync::Notify::new(),
     });
-    // Remember the port: the next start of this instance prefers it (see `bind_listener`).
     let _ = write_atomic(
         &options.state_dir.join(PREFERRED_PORT_FILE),
         &addr.port().to_string(),
@@ -705,10 +578,6 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
     }))
 }
 
-/// The listener for `options`. An explicit `--port` is bound as asked, and fails if it is taken. With port 0
-/// the instance first tries the port it served on last time (its `preferred_port` file), so a restart does not
-/// move it and the URLs other tools recorded stay valid; if that port is gone, or the file is unreadable, any
-/// free port is used.
 async fn bind_listener(options: &ServeOptions) -> Result<tokio::net::TcpListener> {
     let bind = |port: u16| tokio::net::TcpListener::bind(SocketAddr::new(options.host, port));
     if options.port == 0 {
@@ -730,7 +599,6 @@ async fn bind_listener(options: &ServeOptions) -> Result<tokio::net::TcpListener
     })
 }
 
-/// `Ok(lock)` when this process should serve, `Err(health)` to adopt.
 async fn acquire_or_adopt(options: &ServeOptions) -> Result<std::result::Result<LockFile, Health>> {
     use fs2::FileExt;
     let path = options.state_dir.join("lock");
@@ -760,7 +628,6 @@ async fn acquire_or_adopt(options: &ServeOptions) -> Result<std::result::Result<
 }
 
 impl AppState {
-    /// `GET /health` (and the discovery files) as of now.
     fn snapshot(&self) -> Health {
         let status = *self.status.lock().expect("status lock");
         Health {
@@ -836,9 +703,6 @@ impl Server {
         &self.files.dir
     }
 
-    /// Serve until `stop` resolves, the idle timeout passes with no
-    /// embedding request, `/admin/shutdown` is called, or a forward pass
-    /// wedges. Removes the discovery files and releases the lock on return.
     pub async fn run_until<F>(self, stop: F) -> Result<StopReason>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -878,7 +742,6 @@ impl Server {
             biased;
             reason = reason_rx => {
                 let reason = reason.unwrap_or(StopReason::Signal);
-                // Let in-flight requests finish, but never hang on one.
                 let _ = tokio::time::timeout(DRAIN_WAIT, serve).await;
                 reason
             }
@@ -892,13 +755,11 @@ impl Server {
     }
 }
 
-/// Resolve once no embedding request has run for `timeout`.
 async fn wait_idle(state: &AppState, timeout: Duration) {
     loop {
         let last = *state.last_activity.lock().expect("activity lock");
         tokio::time::sleep_until(last + timeout).await;
         if state.in_flight.load(Ordering::SeqCst) > 0 {
-            // A request outlasting the timeout re-arms it when it ends.
             tokio::time::sleep(timeout).await;
             continue;
         }
@@ -909,7 +770,6 @@ async fn wait_idle(state: &AppState, timeout: Duration) {
     }
 }
 
-/// Marks an embedding request in flight; the idle clock restarts when it ends.
 struct Busy<'a>(&'a AppState);
 
 impl Drop for Busy<'_> {
@@ -948,7 +808,6 @@ fn router(state: Arc<AppState>, max_request_bytes: usize) -> Router {
         })
 }
 
-/// Bounds the memory held by request bodies; see [`BODY_BUDGET_FACTOR`].
 struct BodyBudget {
     units: tokio::sync::Semaphore,
     max_request_bytes: usize,
@@ -968,14 +827,6 @@ impl BodyBudget {
     }
 }
 
-/// Admit an embedding request's body: a body of more than
-/// `--max-request-bytes` / [`BODY_BUDGET_EXEMPT_DIVISOR`] bytes (its declared
-/// length; the whole limit when undeclared) waits for its share of the budget
-/// before being read and holds it until the response is built. Smaller bodies
-/// skip the budget, so a short query never queues behind large uploads, even
-/// stalled ones. The read has an idle timeout, so a stalled upload gives its
-/// share back. A declared length over the limit is passed on untouched: the
-/// handler's body extractor refuses it (413) without reading it.
 async fn admit_body(
     State(budget): State<Arc<BodyBudget>>,
     request: Request,
@@ -992,7 +843,6 @@ async fn admit_body(
     let claim = declared.unwrap_or(budget.max_request_bytes);
     let _held = if claim > budget.max_request_bytes / BODY_BUDGET_EXEMPT_DIVISOR {
         let units = claim.div_ceil(BODY_BUDGET_UNIT).max(1);
-        // The semaphore is never closed, so this cannot fail.
         budget.units.acquire_many(units as u32).await.ok()
     } else {
         None
@@ -1048,21 +898,17 @@ async fn health(State(app): State<BodyLimited>) -> Json<Health> {
     Json(app.state.snapshot())
 }
 
-/// `POST /admin/unload`: release the weights without stopping the server
-/// (loopback-only like every route, so only this machine can call it).
 async fn admin_unload(State(app): State<BodyLimited>) -> Json<serde_json::Value> {
     let unloaded = app.state.engine.unload().await;
     Json(json!({ "unloaded": unloaded, "loaded": app.state.engine.is_loaded() }))
 }
 
-/// `POST /admin/shutdown`: ask the server to drain and exit.
 async fn admin_shutdown(State(app): State<BodyLimited>) -> Json<serde_json::Value> {
     app.state.set_status(STATUS_STOPPING);
     app.state.shutdown.notify_one();
     Json(json!({ "status": STATUS_STOPPING }))
 }
 
-/// Query/passage extension to the text protocols.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum InputType {
@@ -1098,7 +944,6 @@ struct OpenAiRequest {
     input_type: Option<InputType>,
 }
 
-/// An item of the multimodal `POST /embed_multimodal` body.
 #[derive(Debug, Deserialize)]
 struct MultimodalItem {
     #[serde(default)]
@@ -1120,7 +965,6 @@ struct MultimodalRequest {
     input_type: Option<InputType>,
 }
 
-/// One `input` item of the multimodal OpenAI protocol.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum OpenAiItem {
@@ -1177,7 +1021,6 @@ impl ApiError {
                     .into_response()
             }
             Protocol::OpenAi => {
-                // OpenAI reports every malformed request as 400.
                 let status = if self.status == StatusCode::UNPROCESSABLE_ENTITY {
                     StatusCode::BAD_REQUEST
                 } else {
@@ -1230,7 +1073,6 @@ fn parse_body<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// A string or an array of strings. Token-id arrays are not supported.
 fn input_texts(
     value: serde_json::Value,
     field: &str,
@@ -1256,25 +1098,18 @@ fn input_texts(
     }
 }
 
-/// Qwen3 uses byte-level BPE: an input never has more tokens than UTF-8
-/// bytes plus template tokens, so only inputs this close to the context
-/// need tokenizing to enforce it.
 const TOKEN_SLACK: usize = 8;
 
 struct Embedded {
     vectors: Vec<Vec<f32>>,
-    /// Exact prompt tokens, when counted.
     tokens: usize,
 }
 
-/// Inputs that passed validation, with the exact prompt tokens when counted.
 struct Checked {
     texts: Vec<String>,
     tokens: usize,
 }
 
-/// Validate, prefix and check the context. `count_all` tokenizes every input
-/// (OpenAI usage); otherwise only inputs that may exceed the context.
 async fn checked_inputs_counting(
     state: &AppState,
     texts: Vec<String>,
@@ -1297,8 +1132,6 @@ async fn checked_inputs_counting(
         None => texts,
     };
     let max_length = state.info.max_length;
-    // With `truncate` the context check is off, so only a caller that wants the
-    // usage figure (`count_all`) needs the exact counts.
     let needs_counts = count_all || !truncate;
     let (indices, candidates): (Vec<usize>, Vec<String>) = texts
         .iter()
@@ -1360,7 +1193,6 @@ async fn checked_inputs(
     )
 }
 
-/// Validate, prefix, check the context, embed (dense servers only).
 async fn embed_inputs(
     state: &AppState,
     texts: Vec<String>,
@@ -1443,7 +1275,6 @@ async fn tei_embed(
                 StatusCode::NOT_FOUND,
                 "this server serves sparse vectors; use /embed_sparse",
             )),
-            // `/embed` on a late server is `late_embed`; this arm is unrouted.
             Engine::Late(_) => Err(ApiError::new(
                 StatusCode::NOT_FOUND,
                 "this server serves token vectors; send `{kind, role, value}` inputs",
@@ -1457,8 +1288,6 @@ async fn tei_embed(
     }
 }
 
-/// Text-only inputs with the caller's prefix applied, for a multimodal
-/// engine's TEI `/embed`.
 fn multimodal_inputs_from_texts(
     state: &AppState,
     texts: Vec<String>,
@@ -1479,8 +1308,6 @@ fn multimodal_inputs_from_texts(
         .collect()
 }
 
-/// The per-request result of `/v1/embeddings`: dense float vectors (dense and
-/// multimodal engines) or learned-sparse `{index, value}` rows (sparse engines).
 enum OpenAiEmbedded {
     Dense {
         vectors: Vec<Vec<f32>>,
@@ -1653,8 +1480,6 @@ async fn openai_embeddings(
     }
 }
 
-/// The multimodal OpenAI `input`: a string, or an array of strings and
-/// `{ "type": "image" | "video" | "audio" | "text", "data": "..." }` items.
 fn openai_multimodal_inputs(
     state: &AppState,
     value: serde_json::Value,
@@ -1744,7 +1569,6 @@ fn push_media(
     Ok(())
 }
 
-/// Decode one base64 media payload; 400 for anything that is not base64.
 fn decode_media(data: &str) -> std::result::Result<MediaBytes, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.trim())
@@ -1762,7 +1586,6 @@ struct SparseValue {
     value: f32,
 }
 
-/// `POST /embed_sparse`: TEI's learned-sparse protocol.
 async fn tei_embed_sparse(
     State(app): State<BodyLimited>,
     body: std::result::Result<Bytes, BytesRejection>,
@@ -1823,7 +1646,6 @@ async fn tei_embed_sparse(
     }
 }
 
-/// `POST /embed_multimodal`: `{ "inputs": [ {text, images, videos, audios} ] }`.
 async fn embed_multimodal(
     State(app): State<BodyLimited>,
     body: std::result::Result<Bytes, BytesRejection>,
@@ -1866,8 +1688,6 @@ async fn embed_multimodal(
                 if list.is_empty() {
                     continue;
                 }
-                // Decode first: an undecodable payload is a request-format
-                // error (400) whatever the engine accepts.
                 let mut decoded = Vec::with_capacity(list.len());
                 for data in list {
                     let media = decode_media(&data).map_err(|message| {
@@ -1933,9 +1753,6 @@ async fn embed_multimodal(
     }
 }
 
-/// One input of the late-interaction `POST /embed` (the ClawGallery VDR
-/// protocol). `kind` is `text` or `caption` (both plain text); `role` is
-/// `query` or `document`.
 #[derive(Deserialize)]
 struct LateItem {
     kind: String,
@@ -1952,10 +1769,6 @@ struct LateRequest {
     inputs: Vec<LateItem>,
 }
 
-/// `POST /embed` on a late-interaction server: every input becomes one
-/// vector per token, encoded with its role's prompt, context and skiplist.
-/// A `model` or `dimensions` other than the served ones is refused, so a
-/// caller never mixes vector spaces in one index.
 async fn late_embed(
     State(app): State<BodyLimited>,
     body: std::result::Result<Bytes, BytesRejection>,
@@ -2048,9 +1861,6 @@ async fn late_embed(
     }
 }
 
-/// An engine failure as an HTTP error. Input the engine refused (media it
-/// cannot decode) is the caller's error; a deadline means the model's thread
-/// is stuck for good, so the server also schedules its own shutdown.
 fn engine_error(state: &AppState, error: InlError) -> ApiError {
     match error {
         InlError::InvalidInput(_) => {
@@ -2068,10 +1878,6 @@ fn engine_error(state: &AppState, error: InlError) -> ApiError {
     }
 }
 
-// ---- programmatic lifecycle ------------------------------------------------
-
-/// An in-process server started by [`Daemon::spawn`]: it owns the listener
-/// and the state files and can be stopped or awaited.
 pub struct ServerHandle {
     url: String,
     state: Arc<AppState>,
@@ -2093,13 +1899,11 @@ impl ServerHandle {
         &self.state_dir
     }
 
-    /// Signal the server and wait for it to drain and release its lock.
     pub async fn stop(self) -> Result<StopReason> {
         self.stop.notify_one();
         self.join.await.map_err(join_error)?
     }
 
-    /// Serve until `stop` resolves, then drain and release the lock.
     pub async fn run_until<F>(self, stop: F) -> Result<StopReason>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -2117,7 +1921,6 @@ impl ServerHandle {
         }
     }
 
-    /// Wait for the server to stop on its own (signal, idle, wedge).
     pub async fn wait(self) -> Result<StopReason> {
         self.join.await.map_err(join_error)?
     }
@@ -2131,21 +1934,13 @@ fn http_error(error: reqwest::Error) -> InlError {
     InlError::Other(format!("http request failed: {error}"))
 }
 
-/// A running server, in this process or another. `Daemon::spawn` returns one
-/// either way: a server already serving the instance is adopted instead of
-/// loading a second copy of the model.
-/// Both variants are built once per process, so the size gap costs nothing.
 #[allow(clippy::large_enum_variant)]
 pub enum Daemon {
-    /// This process loaded the model and owns the listener.
     Serving(ServerHandle),
-    /// Another process already serves this instance.
     Adopted { health: Health, state_dir: PathBuf },
 }
 
 impl Daemon {
-    /// Serve `options.instance` in this process, or adopt the one that already
-    /// does. The returned daemon's `url`/`health` are usable immediately.
     pub async fn spawn(engine: Engine, options: ServeOptions) -> Result<Daemon> {
         let state_dir = options.state_dir.clone();
         match start_engine(engine, options).await? {
@@ -2192,8 +1987,6 @@ impl Daemon {
         }
     }
 
-    /// Stop the server (in-process: signal and drain; adopted: ask the owner
-    /// over HTTP) and wait for it to be gone.
     pub async fn stop(self) -> Result<StopReason> {
         match self {
             Self::Serving(handle) => handle.stop().await,
@@ -2206,7 +1999,6 @@ impl Daemon {
         }
     }
 
-    /// Wait for the server to stop on its own.
     pub async fn wait(self) -> Result<StopReason> {
         match self {
             Self::Serving(handle) => handle.wait().await,
@@ -2224,31 +2016,19 @@ impl Daemon {
     }
 }
 
-/// Out-of-process control of an `inl serve`: discovery files plus HTTP.
 pub struct DaemonClient {
     url: String,
-    /// When set, only a server answering as this instance counts. Unset means
-    /// the state directory itself names the server (see
-    /// [`DaemonClient::from_state_dir`]).
     instance: Option<String>,
     client: reqwest::Client,
 }
 
 impl DaemonClient {
-    /// A client for the server recorded in `state_dir`'s discovery files, or
-    /// `None` when no `port` file exists.
     pub fn discover(state_dir: &Path, instance: &str) -> Option<Self> {
         let mut client = Self::from_state_dir(state_dir)?;
         client.instance = Some(instance.to_string());
         Some(client)
     }
 
-    /// A client for whichever server `state_dir`'s discovery files record,
-    /// without insisting on an instance key. A state directory already names
-    /// one server, and a caller that only knows the directory (a lifecycle
-    /// command) cannot rebuild the key from the device, dtype and attention
-    /// the server was started with. Use [`DaemonClient::discover`] when the
-    /// instance is known and a different server must not be taken for it.
     pub fn from_state_dir(state_dir: &Path) -> Option<Self> {
         let port: u16 = std::fs::read_to_string(state_dir.join("port"))
             .ok()?
@@ -2271,8 +2051,6 @@ impl DaemonClient {
         &self.url
     }
 
-    /// The server's health when it answers as this instance, whatever its
-    /// `status` (including `loading` / `stopping`).
     pub async fn health(&self) -> Option<Health> {
         let health: Health = self
             .client
@@ -2289,12 +2067,10 @@ impl DaemonClient {
         }
     }
 
-    /// The server's health when it answers as this instance and is ready.
     pub async fn probe(&self) -> Option<Health> {
         self.health().await.filter(Health::is_ready)
     }
 
-    /// Poll `/health` until the server is ready or `timeout` elapses.
     pub async fn wait_ready(&self, timeout: Duration) -> Result<Health> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -2312,7 +2088,6 @@ impl DaemonClient {
         }
     }
 
-    /// `POST /admin/shutdown`: ask the server to drain and exit.
     pub async fn stop(&self) -> Result<()> {
         let response = self
             .client
@@ -2331,8 +2106,6 @@ impl DaemonClient {
         Ok(())
     }
 
-    /// `POST /admin/unload`: release the model weights; true when a model was
-    /// resident.
     pub async fn unload(&self) -> Result<bool> {
         let response = self
             .client

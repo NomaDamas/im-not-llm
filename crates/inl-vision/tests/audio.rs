@@ -1,8 +1,3 @@
-//! Audio goldens against `scripts/gen_audio_golden.py`: the log-mel features
-//! and the 30 s cap (need `ffmpeg`), the audio tower output and the engine's
-//! embeddings (need the cached checkpoint, so `#[ignore]`d). All skip cleanly
-//! without `ffmpeg`.
-
 mod common;
 
 use candle_core::{DType, Device, Tensor};
@@ -78,8 +73,6 @@ fn audio_tower_matches_the_reference() {
     let hidden: Tensor = output.hidden.squeeze(0).unwrap();
     let actual: Vec<Vec<f32>> = hidden.to_vec2().unwrap();
     assert_eq!(actual.len(), golden.tower_frames);
-    // The fixture clip has no padding rows after subsampling, so every
-    // sampled row is a real frame.
     assert_eq!(golden.tower_valid, golden.tower_frames);
     let (worst, worst_cosine, magnitude) = compare_rows(&actual, &golden.tower);
     eprintln!(
@@ -94,7 +87,6 @@ fn audio_tower_matches_the_reference() {
     );
 }
 
-/// A mono 16-bit PCM WAV of `seconds` of a 440 Hz tone.
 fn tone_wav(seconds: f64) -> Vec<u8> {
     let rate = audio::SAMPLE_RATE as u32;
     let samples: Vec<i16> = (0..(seconds * rate as f64) as usize)
@@ -106,8 +98,8 @@ fn tone_wav(seconds: f64) -> Vec<u8> {
     wav.extend_from_slice(&(36 + data).to_le_bytes());
     wav.extend_from_slice(b"WAVEfmt ");
     wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
     wav.extend_from_slice(&rate.to_le_bytes());
     wav.extend_from_slice(&(rate * 2).to_le_bytes());
     wav.extend_from_slice(&2u16.to_le_bytes());
@@ -142,8 +134,6 @@ fn clip(bytes: Vec<u8>) -> MediaBytes {
     }
 }
 
-/// `INL_TEST_DEVICE=cpu|metal|cuda` runs the golden on that device (default
-/// CPU): the reference vectors are CPU f32 outputs of the Hugging Face model.
 fn options() -> MultimodalOptions {
     let device = std::env::var("INL_TEST_DEVICE").unwrap_or_else(|_| "cpu".to_string());
     MultimodalOptions::default()
@@ -177,8 +167,6 @@ async fn audio_embeddings_match_the_reference() {
         audios: vec![clip(wav)],
         ..Default::default()
     };
-    // Alone, then in one call with a 30 s clip: the short clip is padded to
-    // the long one in a shared audio pass, which must not move its embedding.
     for (label, inputs) in [
         ("alone", vec![audio_only.clone(), interleaved.clone()]),
         (

@@ -1,13 +1,3 @@
-//! Locating model files: a Hugging Face repo (downloaded into the cache on
-//! first use) or a local directory laid out like one. Shared by every native
-//! engine so they resolve `HF_HOME`, `HF_ENDPOINT` and `HF_TOKEN` alike.
-//!
-//! A download announces itself in the log (the progress bar only draws on a
-//! terminal, and the weights take minutes on a slow link), and the weights it
-//! brings are checked against the sha256 the Hub names the blob after, so a
-//! damaged partial download is replaced instead of left in the cache for every
-//! later run to trip over.
-
 use crate::error::{InlError, Result};
 use hf_hub::api::sync::{ApiBuilder, ApiRepo};
 use hf_hub::{Cache, CacheRepo, Repo, RepoType};
@@ -16,7 +6,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Why a file of a Hub repo could not be had. Displays as one actionable line.
 #[derive(Debug)]
 pub struct HubError {
     message: String,
@@ -25,23 +14,16 @@ pub struct HubError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HubErrorKind {
-    /// The Hub answered 404: the repo has no such file.
     Missing,
-    /// The file arrived but does not match the hash the Hub published for it.
     Damaged,
-    /// Anything else: network, server error, local I/O, a held lock.
     Unavailable,
 }
 
 impl HubError {
-    /// The file arrived but does not match the hash the Hub published for it,
-    /// as opposed to not arriving at all.
     pub fn is_damaged(&self) -> bool {
         self.kind == HubErrorKind::Damaged
     }
 
-    /// The Hub says the repo has no such file (HTTP 404), as opposed to the
-    /// file being unreachable for now.
     pub fn is_missing(&self) -> bool {
         self.kind == HubErrorKind::Missing
     }
@@ -55,7 +37,6 @@ impl std::fmt::Display for HubError {
 
 impl std::error::Error for HubError {}
 
-/// A Hugging Face repo behind the local cache.
 pub struct HubRepo {
     api: ApiRepo,
     cache: CacheRepo,
@@ -68,7 +49,6 @@ pub fn hf_repo(repo_id: &str, default_cache_dir: PathBuf) -> Result<HubRepo> {
     hf_repo_at(repo_id, "main", default_cache_dir)
 }
 
-/// [`hf_repo`] at a branch, tag or commit instead of `main`.
 pub fn hf_repo_at(repo_id: &str, revision: &str, default_cache_dir: PathBuf) -> Result<HubRepo> {
     let cache_dir = std::env::var("HF_HOME")
         .map(PathBuf::from)
@@ -93,8 +73,6 @@ impl HubRepo {
         Self::at_revision(repo_id, "main", cache_dir, endpoint, token)
     }
 
-    /// A repo at a branch, tag or commit. A commit pins the files: the cache
-    /// keeps them under that commit, so they are read offline once downloaded.
     pub fn at_revision(
         repo_id: &str,
         revision: &str,
@@ -121,12 +99,6 @@ impl HubRepo {
         })
     }
 
-    /// The local path of `name`, downloading it first when it is not cached.
-    ///
-    /// Downloads of one file into one cache are serialised across threads and
-    /// processes by a lock file, and whoever waited on the lock reads the file
-    /// the holder brought instead of downloading it again. (`hf-hub`'s own
-    /// blob lock gives up after five seconds, which a weights download outlasts.)
     pub fn get(&self, name: &str) -> std::result::Result<PathBuf, HubError> {
         if let Some(path) = self.cache.get(name) {
             return Ok(path);
@@ -166,14 +138,10 @@ impl HubRepo {
         Ok(path)
     }
 
-    /// Folder of this repo inside the cache (`models--org--name`), the unit to
-    /// copy to a machine that cannot reach the Hub.
     fn folder(&self) -> String {
         format!("models--{}", self.id.replace('/', "--"))
     }
 
-    /// An exclusive lock on downloading `name` into this cache, held until the
-    /// returned file is dropped. Blocks while another thread or process holds it.
     fn download_lock(&self, name: &str) -> std::result::Result<std::fs::File, HubError> {
         let dir = self.cache_dir.join(self.folder()).join(".inl-locks");
         let path = dir.join(format!("{}.lock", name.replace(['/', '\\'], "--")));
@@ -220,9 +188,6 @@ impl HubRepo {
         }
     }
 
-    /// `path` as downloaded, unless its content fails the sha256 check: then it
-    /// is removed and fetched once more, and a second failure is an error that
-    /// leaves nothing in the cache.
     fn verified(&self, name: &str, path: PathBuf) -> std::result::Result<PathBuf, HubError> {
         let damage = |path: &Path| match check_blob(path) {
             Ok(BlobCheck::Damaged { expected, actual }) => Ok(Some((expected, actual))),
@@ -267,20 +232,15 @@ impl HubRepo {
     }
 }
 
-/// What a sha256 check of a cached blob found.
 enum BlobCheck {
     Intact,
     Damaged {
         expected: String,
         actual: String,
     },
-    /// The blob is not named after its content hash (small git files, a copy
-    /// outside the Hub layout), so there is nothing to compare against.
     Unchecked,
 }
 
-/// Hash the blob behind a snapshot entry. LFS blobs are named by the sha256 of
-/// their content, which is what `hf-hub` stores under `blobs/`.
 fn check_blob(pointer: &Path) -> std::io::Result<BlobCheck> {
     let blob = std::fs::canonicalize(pointer)?;
     let expected = match blob.file_name().and_then(|name| name.to_str()) {
@@ -307,7 +267,6 @@ fn check_blob(pointer: &Path) -> std::io::Result<BlobCheck> {
     })
 }
 
-/// Remove a cached file: the blob its snapshot entry points at, and the entry.
 fn discard(pointer: &Path) {
     if let Ok(blob) = std::fs::canonicalize(pointer) {
         let _ = std::fs::remove_file(blob);
@@ -315,20 +274,16 @@ fn discard(pointer: &Path) {
     let _ = std::fs::remove_file(pointer);
 }
 
-/// Token written by `huggingface-cli login`; `Cache::default` panics without a home directory.
 fn default_hf_token() -> Option<String> {
     let has_home = std::env::var_os("HOME").is_some() || std::env::var_os("USERPROFILE").is_some();
     has_home.then(|| hf_hub::Cache::default().token()).flatten()
 }
 
-/// Safetensors files of a repo, resolving `model.safetensors.index.json` for sharded checkpoints.
 pub fn safetensors_weight_files(repo: &HubRepo) -> Result<Vec<PathBuf>> {
     const SINGLE_FILE: &str = "model.safetensors";
     const INDEX_FILE: &str = "model.safetensors.index.json";
     match repo.get(SINGLE_FILE) {
         Ok(path) => return Ok(vec![path]),
-        // Only a 404 says the checkpoint is sharded; a damaged or unreachable
-        // single file must be reported as itself, not as a missing index.
         Err(error) if error.is_missing() => {}
         Err(error) => return Err(InlError::Inference(format!("native model {error}"))),
     }
@@ -352,16 +307,12 @@ pub fn safetensors_weight_files(repo: &HubRepo) -> Result<Vec<PathBuf>> {
     shards.iter().map(|file| fetch(file)).collect()
 }
 
-/// Where a native model's files come from.
 pub enum ModelSource {
-    /// A directory laid out like a Hugging Face snapshot (offline use, tests).
     Dir(PathBuf),
     Hub(Box<HubRepo>),
 }
 
 impl ModelSource {
-    /// `model` names a local directory when one exists at that path, else a
-    /// Hugging Face repo id.
     pub fn resolve(model: &str, default_cache_dir: PathBuf) -> Result<Self> {
         let path = Path::new(model);
         if path.is_dir() {
@@ -370,7 +321,6 @@ impl ModelSource {
         Ok(Self::Hub(Box::new(hf_repo(model, default_cache_dir)?)))
     }
 
-    /// A file that must exist.
     pub fn fetch(&self, name: &str) -> Result<PathBuf> {
         match self {
             Self::Dir(dir) => {
@@ -420,10 +370,6 @@ mod tests {
         hex::encode(Sha256::digest(bytes))
     }
 
-    /// The two requests `hf-hub` makes per file: a `Range: bytes=0-0` probe for
-    /// the headers, then a ranged GET for the body. The first `bad_bodies`
-    /// bodies are corrupted copies of the same length; every body takes
-    /// `body_delay` to arrive.
     struct FakeHub {
         good: Vec<u8>,
         bad: Vec<u8>,
@@ -520,8 +466,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_first_uses_download_the_file_once() {
-        // hf-hub's own lock gives the second caller five one-second retries and
-        // then re-downloads; a slow body makes the callers overlap.
         let fx = fixture_with(0, std::time::Duration::from_millis(1500)).await;
         let (a, b) = tokio::join!(
             fetch(&fx.repo, "model.safetensors"),
@@ -684,7 +628,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = blob(dir.path(), "model.safetensors", b"anything");
         assert!(matches!(check_blob(&local).unwrap(), BlobCheck::Unchecked));
-        // A 40-character git blob id names small non-LFS files.
         let git = blob(dir.path(), &"a".repeat(40), b"{}");
         assert!(matches!(check_blob(&git).unwrap(), BlobCheck::Unchecked));
     }

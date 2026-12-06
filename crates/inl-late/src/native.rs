@@ -1,8 +1,3 @@
-//! In-process late-interaction encoder: a Sentence-Transformers
-//! `MultiVectorEncoder` checkpoint (Qwen3.5 tower, `Dense` projection,
-//! `MultiVectorMask` skiplist, `Normalize`) on candle. Device/dtype selection,
-//! the load slot and the per-batch deadline come from `inl-core`.
-
 use super::qwen3_5::{Config, Qwen35Text};
 use super::{LateEngine, MultiVector, Task};
 use async_trait::async_trait;
@@ -21,33 +16,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokenizers::Tokenizer;
 
-/// Default model: perplexity-ai/pplx-embed-v2-late-0.6b.
 pub const DEFAULT_MODEL_ID: &str = "perplexity-ai/pplx-embed-v2-late-0.6b";
 
-/// Default cap on padded tokens (`inputs x longest input`) per forward pass:
-/// two full-length (4096-token) documents.
 pub const DEFAULT_MAX_BATCH_TOKENS: usize = 8192;
 
-/// Settings for an in-process late-interaction encoder. `id` is a Hugging
-/// Face repo id or a directory laid out like a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LateOptions {
     pub id: String,
-    /// `auto`, `cpu`, `metal`, or `cuda`; `None` is `auto`.
     pub device: Option<String>,
-    /// `auto`, `f32`, `f16`, or `bf16`; `None`/`auto` is f32.
     pub dtype: Option<String>,
-    /// Caps the checkpoint's query and document lengths; `None` keeps them.
     pub max_length: Option<usize>,
-    /// Inputs per forward pass.
     pub batch_size: usize,
-    /// Cap on padded tokens (`inputs x longest input`) per forward pass.
     pub max_batch_tokens: usize,
-    /// Deadline for one forward pass unless `per_batch_timeout_seconds` is set.
     pub timeout_seconds: u64,
-    /// Deadline in seconds for one forward pass; at least 900 on CPU.
     pub per_batch_timeout_seconds: Option<u64>,
-    /// Directory for cached model files (`INL_CACHE_DIR` when unset).
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -114,23 +96,16 @@ impl LateOptions {
     }
 }
 
-/// Process-wide like the other engines: a timed-out forward pass strands its
-/// thread (and the model) until exit, so later calls must fail fast.
 static LATE_DEADLINE: BatchDeadline = BatchDeadline::new();
 
-/// Per-task settings of the checkpoint.
 struct TaskSetup {
     prompt: String,
-    /// Context in tokens, prompt included.
     length: usize,
-    /// Token ids dropped from the output (the document skiplist).
     skip: Vec<u32>,
 }
 
-/// Everything resident once the model is loaded.
 struct Loaded {
     model: Qwen35Text,
-    /// `1_Dense` as `[in, out]`, f32.
     projection: Tensor,
     bias: Option<Tensor>,
     normalize: bool,
@@ -156,7 +131,6 @@ impl Loaded {
     }
 }
 
-/// The in-process late-interaction encoder.
 pub struct LateEncoder {
     model_id: String,
     device: DeviceSpec,
@@ -173,8 +147,6 @@ pub struct LateEncoder {
 }
 
 impl LateEncoder {
-    /// Build an encoder from `options`. Nothing is loaded until the first
-    /// encode (or [`Self::identity`]).
     pub fn new(options: LateOptions) -> Result<Self> {
         if options.id.trim().is_empty() {
             return Err(InlError::Config(
@@ -227,8 +199,6 @@ impl LateEncoder {
                 let (timeout, explicit) = (self.batch_timeout, self.batch_timeout_explicit);
                 tokio::task::spawn_blocking(move || {
                     let device = resolve_device(device)?;
-                    // f32 unless asked otherwise: the reference runs f32, and
-                    // MaxSim ranks on small per-token differences.
                     let dtype = dtype.map_or(DType::F32, DtypeSpec::to_candle);
                     let source =
                         ModelSource::resolve(&model_id, model_cache_dir(cache_dir.as_deref()))?;
@@ -254,8 +224,6 @@ impl LateEncoder {
             .await
     }
 
-    /// The token-vector space this encoder produces. Loads the model if needed.
-    /// `max_length` is the document context.
     pub async fn identity(&self) -> Result<EngineInfo> {
         let loaded = self.loaded().await?;
         Ok(EngineInfo {
@@ -269,7 +237,6 @@ impl LateEncoder {
         })
     }
 
-    /// Release the model weights; the next call reloads them.
     pub async fn unload(&self) -> bool {
         self.inner.unload().await
     }
@@ -278,8 +245,6 @@ impl LateEncoder {
         self.inner.is_loaded()
     }
 
-    /// Token ids per input for `task`: prompt prepended, cut at the task's
-    /// context.
     async fn tokenize(
         &self,
         loaded: &Arc<Loaded>,
@@ -313,7 +278,6 @@ impl LateEncoder {
         })?
     }
 
-    /// Encode `texts` for `task`: one vector per kept token, in token order.
     pub async fn encode(&self, texts: Vec<String>, task: Task) -> Result<Vec<MultiVector>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -322,8 +286,6 @@ impl LateEncoder {
         let loaded = self.loaded().await?;
         let tokenized = self.tokenize(&loaded, texts, task).await?;
         let lengths: Vec<usize> = tokenized.iter().map(Vec::len).collect();
-        // Longest first so a batch holds similar lengths; results go back to
-        // input order below.
         let order = longest_first(&lengths);
         let mut slots: Vec<Option<Vec<u32>>> = tokenized.into_iter().map(Some).collect();
         let sorted: Vec<Vec<u32>> = order
@@ -451,8 +413,6 @@ fn module_file(dir: &str, name: &str) -> String {
     }
 }
 
-/// Read the checkpoint: the module pipeline from `modules.json`, the
-/// Qwen3.5 `config.json`, prompts and lengths, weights and `tokenizer.json`.
 fn load_model(
     source: &ModelSource,
     device: &Device,
@@ -589,8 +549,6 @@ fn load_model(
             "native late model keep_only_token_ids is not supported".to_string(),
         ));
     }
-    // As the reference: a skiplist word counts only when it is one vocabulary
-    // token; anything else would drop real unknown tokens.
     let skip: Vec<u32> = mask
         .skiplist_words
         .iter()
@@ -626,8 +584,6 @@ fn load_model(
     })
 }
 
-/// Right-pad `rows`, run the tower, project, normalize, and keep each row's
-/// real tokens that are not on the task's skiplist.
 fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>], task: Task) -> Result<Vec<MultiVector>> {
     let fail = |error: candle_core::Error| {
         InlError::Inference(format!("native late forward failed: {error}"))
@@ -651,7 +607,6 @@ fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>], task: Task) -> Result<Vec<Mu
             projected = projected.broadcast_add(bias)?;
         }
         if loaded.normalize {
-            // `F.normalize`: x / max(||x||, 1e-12).
             let norm = projected
                 .sqr()?
                 .sum_keepdim(D::Minus1)?
@@ -682,15 +637,12 @@ fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>], task: Task) -> Result<Vec<Mu
         .collect()
 }
 
-/// Input indices ordered by token length, longest first; ties keep input order.
 fn longest_first(lengths: &[usize]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(lengths[index]));
     order
 }
 
-/// Consecutive batches of at most `batch_size` inputs and `max_batch_tokens`
-/// padded tokens (`inputs x longest`); a single input always forms a batch.
 fn plan_batches(
     lengths: &[usize],
     batch_size: usize,

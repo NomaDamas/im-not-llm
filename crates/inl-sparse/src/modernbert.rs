@@ -1,29 +1,10 @@
-//! ModernBERT masked-LM + SPLADE pooling, in candle, for the in-process
-//! sparse encoder.
-//!
-//! The network is ModernBERT as shipped in `nlpai-lab/KURE-Sparse-nano`
-//! (`ModernBertForMaskedLM`, bidirectional attention, alternating global and
-//! 128-token sliding-window layers, GeGLU MLP, tied decoder). The pooling is
-//! KURE's `ShiftedTopKSpladePooling`: per position
-//! `log(1 + relu(logit - shift))`, prefix tokens (`[Q] ` / `[D] `) masked out
-//! of both the positions and the vocabulary, max over positions, then a max
-//! fold of the vocabulary onto canonical terms. Weight names and numerics
-//! follow the Hugging Face reference; the golden test reproduces its output.
-//!
-//! The implementation is written against this checkpoint family rather than
-//! reusing `candle_transformers::models::modernbert`, which is not a
-//! dependency of this crate, applies no padding mask to the sliding window
-//! of padded keys, and has no MLM-logit chunking.
-
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{LayerNorm, Linear, Module, VarBuilder};
 use inl_core::{InlError, Result};
 use serde::Deserialize;
 
-/// `model_type` of the checkpoint's `config.json`.
 pub const MODEL_TYPE: &str = "modernbert";
 
-/// `config.json` of a ModernBERT checkpoint (the fields the forward pass uses).
 #[derive(Debug, Clone, Deserialize)]
 pub struct ModernBertConfig {
     pub vocab_size: usize,
@@ -31,8 +12,6 @@ pub struct ModernBertConfig {
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
-    /// What the Hugging Face model reads. Older exports only have
-    /// `layer_norm_eps`; the shipped KURE config has both.
     #[serde(default)]
     norm_eps: Option<f64>,
     #[serde(default)]
@@ -99,13 +78,10 @@ impl ModernBertConfig {
         self.hidden_size / self.num_attention_heads
     }
 
-    /// LayerNorm epsilon: `norm_eps`, else `layer_norm_eps`, else 1e-5.
     pub fn eps(&self) -> f64 {
         self.norm_eps.or(self.layer_norm_eps).unwrap_or(1e-5)
     }
 
-    /// Reject configurations whose weights this implementation would
-    /// silently mis-read (it supports the layout the checkpoint family uses).
     pub fn validate(&self) -> Result<()> {
         let unsupported = |what: &str| {
             Err(InlError::Inference(format!(
@@ -148,7 +124,6 @@ impl ModernBertConfig {
         index.is_multiple_of(self.global_attn_every_n_layers)
     }
 
-    /// `(global, local)` RoPE bases.
     fn thetas(&self) -> Result<(f64, f64)> {
         if let Some(rope) = &self.rope_parameters {
             return Ok((
@@ -168,11 +143,6 @@ impl ModernBertConfig {
 
 type CResult<T> = candle_core::Result<T>;
 
-/// LayerNorm without bias. candle's generic path is about ten small kernels
-/// per call (mean, subtract, square, sum, divide, sqrt, ...) and the model
-/// has 47 of them; on Metal the fused kernel does it in one launch, with a
-/// zero bias standing in for the absent one. Other devices keep candle's
-/// reference implementation, whose numerics the golden tests pin.
 struct Norm {
     reference: LayerNorm,
     fused: Option<(Tensor, f32)>,
@@ -208,19 +178,8 @@ impl Norm {
     }
 }
 
-/// Query rows per attention block. Scores are materialized as
-/// `batch x heads x QUERY_TILE x seq`, never `seq x seq`, so an 8192-token
-/// input costs ~100 MB of scratch instead of ~3 GB.
 const QUERY_TILE: usize = 256;
 
-/// Packed speaking positions the MLM head, the decoder projection and the
-/// pooling handle at once. The projection is `tokens x vocab`, 200 KB per
-/// token in f32 for this vocabulary, so this number alone sets the scratch
-/// memory of the encoder, whatever the batch.
-///
-/// Measured on KURE-Sparse-nano with a full sync: 128 tokens encode as fast as
-/// 1024 (SciFact 15.6 vs 15.2-15.7 chunks/s, Korean 31.7-35.7 vs 32.8) and cut
-/// the Metal peak from 2.2 GB to 1.56 GB and the CPU peak from 3.4 GB to 1.0 GB.
 const LOGIT_TOKENS: usize = 128;
 
 struct Rotary {
@@ -229,8 +188,6 @@ struct Rotary {
 }
 
 impl Rotary {
-    /// `cos` / `sin` of every position below `positions`, `[positions, head_dim / 2]`.
-    /// Computed in f64 then stored in the model dtype.
     fn new(
         head_dim: usize,
         theta: f64,
@@ -259,8 +216,6 @@ impl Rotary {
         })
     }
 
-    /// Rotate `x: [batch, seq, heads, head_dim]` (half-split pairing, as HF),
-    /// the layout the projections produce, so no transpose copy precedes it.
     fn apply(&self, x: &Tensor) -> CResult<Tensor> {
         let seq = x.dim(1)?;
         let cos = self.cos.narrow(0, 0, seq)?;
@@ -269,8 +224,6 @@ impl Rotary {
     }
 }
 
-/// Rows `[first, first + count)` of a weight `[out, in]` as a bias-free
-/// projection with its own contiguous storage.
 fn rows_of(weight: &Tensor, first: usize, count: usize) -> CResult<Linear> {
     Ok(Linear::new(
         weight.narrow(0, first, count)?.contiguous()?,
@@ -278,10 +231,6 @@ fn rows_of(weight: &Tensor, first: usize, count: usize) -> CResult<Linear> {
     ))
 }
 
-/// The checkpoint's fused `Wqkv` is split into three projections at load:
-/// each output is already `[batch, seq, heads, head_dim]`, so rope runs on it
-/// directly and the fused kernel reads the transposed views, where slicing a
-/// fused output costs three strided copies per layer.
 struct Attention {
     wq: Linear,
     wk: Linear,
@@ -319,7 +268,6 @@ impl Attention {
                 .forward(hidden)?
                 .reshape((batch, seq, self.heads, self.head_dim))
         };
-        // [batch, heads, seq, head_dim] views of [batch, seq, heads, head_dim].
         let q = rotary.apply(&project(&self.wq)?)?.transpose(1, 2)?;
         let k = rotary.apply(&project(&self.wk)?)?.transpose(1, 2)?;
         let v = project(&self.wv)?.transpose(1, 2)?;
@@ -332,20 +280,13 @@ impl Attention {
     }
 }
 
-/// How attention scores are computed. Both compute the same function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AttentionBackend {
-    /// candle's fused scaled-dot-product kernel (Metal): one launch per layer
-    /// instead of about five per query tile, and the score matrix is never
-    /// materialized.
     Sdpa,
-    /// Matmul / mask / softmax / matmul over blocks of query rows, bounded
-    /// scratch on every device.
     Tiled,
 }
 
 impl AttentionBackend {
-    /// Head sizes the Metal SDPA kernel is instantiated for.
     const SDPA_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 
     /// The fused kernel where `device` has one that supports `head_dim`;
@@ -360,9 +301,6 @@ impl AttentionBackend {
     }
 }
 
-/// Attention over `q`, `k`, `v` (`[batch, heads, seq, head_dim]`, possibly
-/// strided views) with the additive `mask` (`[batch, 1, seq, seq]`, model
-/// dtype); `scale` multiplies the scores before the mask.
 fn attend(
     backend: AttentionBackend,
     q: &Tensor,
@@ -400,9 +338,6 @@ fn attend(
     }
 }
 
-/// GeGLU MLP. The checkpoint's fused `Wi` is split into its two halves at
-/// load, so `gelu` and the gate product read contiguous tensors instead of
-/// strided halves of one output (about 2.5x slower on Metal).
 struct Mlp {
     wi_input: Linear,
     wi_gate: Linear,
@@ -422,7 +357,6 @@ impl Mlp {
         })
     }
 
-    /// `gelu(first half) * second half`.
     fn forward(&self, hidden: &Tensor) -> CResult<Tensor> {
         let input = self.wi_input.forward(hidden)?.gelu_erf()?;
         self.wo.forward(&(input * self.wi_gate.forward(hidden)?)?)
@@ -444,19 +378,14 @@ pub struct ModernBertMlm {
     final_norm: Norm,
     head_dense: Linear,
     head_norm: Norm,
-    /// Tied to the token embeddings, without its bias: see `decoder_bias`.
     decoder: Linear,
-    /// `[1, vocab]` f32. Added once per row after the max over positions
-    /// ([`SpladePooling::pool_states`]), not to every position's logits.
     decoder_bias: Option<Tensor>,
     global_rotary: Rotary,
     local_rotary: Rotary,
     half_window: usize,
     positions: usize,
-    /// Query rows per attention block ([`QUERY_TILE`]); only the tiled backend reads it.
     tile: usize,
     head_dim: usize,
-    /// Tokens per decoder/pooling block ([`LOGIT_TOKENS`]).
     logit_tokens: usize,
     device: Device,
     dtype: DType,
@@ -464,8 +393,6 @@ pub struct ModernBertMlm {
 }
 
 impl ModernBertMlm {
-    /// Build from checkpoint tensors (`model.layers.N.attn.Wqkv.weight`, ...).
-    /// `positions` bounds the sequence length the rotary tables cover.
     pub fn load(cfg: &ModernBertConfig, vb: VarBuilder, positions: usize) -> Result<Self> {
         cfg.validate()?;
         Self::build(cfg, vb, positions).map_err(|error| {
@@ -484,7 +411,6 @@ impl ModernBertMlm {
         for index in 0..cfg.num_hidden_layers {
             let layer = model.pp(format!("layers.{index}"));
             layers.push(Layer {
-                // The first layer's pre-attention norm is the identity (absent from the checkpoint).
                 attn_norm: if index == 0 {
                     None
                 } else {
@@ -500,7 +426,6 @@ impl ModernBertMlm {
         let head = vb.pp("head");
         let head_dense = candle_nn::linear_no_bias(hidden, hidden, head.pp("dense"))?;
         let head_norm = Norm::load(hidden, cfg.eps(), head.pp("norm"))?;
-        // The decoder is tied to the token embeddings; only its bias is stored.
         let decoder_bias = if cfg.decoder_bias {
             Some(
                 vb.get(cfg.vocab_size, "decoder.bias")?
@@ -561,14 +486,12 @@ impl ModernBertMlm {
         self.dtype
     }
 
-    /// Query rows per attention block; tests shrink it to exercise tiling.
     #[cfg(test)]
     pub(crate) fn with_tile(mut self, tile: usize) -> Self {
         self.tile = tile.max(1);
         self
     }
 
-    /// Tokens per decoder/pooling block; tests shrink it to exercise blocking.
     #[cfg(test)]
     pub(crate) fn with_logit_tokens(mut self, tokens: usize) -> Self {
         self.logit_tokens = tokens.max(1);
@@ -579,8 +502,6 @@ impl ModernBertMlm {
         self.positions
     }
 
-    /// Attention kernel this model runs for any batch longer than one token:
-    /// `"sdpa"` (fused, Metal) or `"tiled"`.
     pub fn attention_name(&self) -> &'static str {
         match AttentionBackend::resolve(&self.device, self.head_dim, 2) {
             AttentionBackend::Sdpa => "sdpa",
@@ -588,9 +509,6 @@ impl ModernBertMlm {
         }
     }
 
-    /// Additive masks `[batch, 1, seq, seq]`: `(global, sliding)`. A key that
-    /// is padding is masked in both; the sliding mask also masks keys more
-    /// than `half_window` positions from the query.
     fn masks(&self, lengths: &[usize], seq: usize) -> CResult<(Tensor, Tensor)> {
         const NEG: f32 = -1e4;
         let batch = lengths.len();
@@ -616,8 +534,6 @@ impl ModernBertMlm {
         Ok((build(global)?, build(local)?))
     }
 
-    /// Final hidden state (after `final_norm`), `[batch, seq, hidden]`, for
-    /// right-padded `ids` (`[batch, seq]`, u32) with real lengths `lengths`.
     fn hidden_states(&self, ids: &Tensor, lengths: &[usize]) -> CResult<Tensor> {
         let (batch, seq) = ids.dims2()?;
         if lengths.len() != batch {
@@ -653,7 +569,6 @@ impl ModernBertMlm {
         self.final_norm.forward(&hidden)
     }
 
-    /// MLM head and bias-free decoder for packed positions `[tokens, hidden]`.
     fn project(&self, hidden: &Tensor) -> CResult<Tensor> {
         let head = self
             .head_norm
@@ -661,13 +576,6 @@ impl ModernBertMlm {
         self.decoder.forward(&head)
     }
 
-    /// SPLADE term weights, one dense `[dimension]` row per input.
-    ///
-    /// `rows` are the real token ids of each input (the same ones that were
-    /// right-padded into `ids`). Only their speaking positions go through the
-    /// MLM head and the decoder, at most `logit_tokens` of them at a time, so
-    /// the logit tensors stay bounded whatever the batch size or the sequence
-    /// length; the max over positions is exact across any blocking.
     pub fn splade(
         &self,
         ids: &Tensor,
@@ -691,11 +599,8 @@ impl ModernBertMlm {
     }
 }
 
-/// The positions that may speak (real, non-prefix tokens), packed row by row.
 struct Speakers {
-    /// `row * seq + position` of every speaking position, row-major.
     index: Vec<u32>,
-    /// Exclusive end of each row's run in `index`.
     ends: Vec<usize>,
 }
 
@@ -715,9 +620,6 @@ impl Speakers {
     }
 }
 
-/// KURE's `ShiftedTopKSpladePooling` (`pooling_strategy = "max"`,
-/// `activation_function = "relu"`, `top_k` unset), from the module's
-/// `config.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SpladePooling {
     #[serde(default = "default_max")]
@@ -744,7 +646,6 @@ fn default_relu() -> String {
 }
 
 impl SpladePooling {
-    /// Refuse a pooling whose behavior this port does not reproduce.
     pub fn validate(&self, vocab_size: usize) -> Result<()> {
         let unsupported = |what: String| {
             Err(InlError::Inference(format!(
@@ -782,7 +683,6 @@ impl SpladePooling {
         Ok(())
     }
 
-    /// Number of output terms (`max(canonical_ids) + 1`, or the vocabulary).
     pub fn dimension(&self, vocab_size: usize) -> usize {
         self.canonical_ids
             .as_ref()
@@ -790,19 +690,6 @@ impl SpladePooling {
             .map_or(vocab_size, |max| *max as usize + 1)
     }
 
-    /// Term weights of every row of `states` (`[batch, seq, width]`, rows
-    /// right-padded; `rows` are their real token ids). `project` maps packed
-    /// positions `[tokens, width]` to bias-free logits `[tokens, vocab]`, at
-    /// most `block` tokens at a time; `bias` (`[1, vocab]`, f32) is the
-    /// decoder bias.
-    ///
-    /// Only real, non-prefix positions are projected: padding and the prefix
-    /// never reach the decoder. Positions are reduced by a per-term max alone
-    /// and every later step (bias, shift, `relu`, `ln(1 + x)`, the 0/1
-    /// vocabulary mask) is monotone in the logit, so those run once per row
-    /// in [`Self::finish`] rather than once per position; a max is exact
-    /// across any blocking. A row with no speaking position pools to zero, as
-    /// in the reference, whose position mask zeroes the shifted logit.
     fn pool_states(
         &self,
         states: &Tensor,
@@ -871,11 +758,6 @@ impl SpladePooling {
         self.fold(&self.finish(&Tensor::cat(&pooled, 0)?, bias, &open)?)
     }
 
-    /// Term weights `ln(1 + relu(max + bias - shift))` from the per-row max
-    /// of the bias-free logits (`[rows, vocab]`, f32, `-inf` for a row that
-    /// had no speaking position), zero for a masked vocabulary entry (`open`:
-    /// `[1, vocab]`, 0 or 1). `relu` runs before the mask so `-inf` never
-    /// meets a zero.
     fn finish(&self, pooled: &Tensor, bias: Option<&Tensor>, open: &Tensor) -> CResult<Tensor> {
         let logit = match bias {
             Some(bias) => pooled.broadcast_add(bias)?,
@@ -884,7 +766,6 @@ impl SpladePooling {
         ((logit - self.logit_shift)?.relu()?.broadcast_mul(open)? + 1.0)?.log()
     }
 
-    /// Fold the vocabulary onto canonical terms (max per term), on the host.
     fn fold(&self, pooled: &Tensor) -> CResult<Vec<Vec<f32>>> {
         let dense = pooled.to_vec2::<f32>()?;
         let Some(canonical) = &self.canonical_ids else {
@@ -906,7 +787,6 @@ impl SpladePooling {
             .collect())
     }
 
-    /// Pool already materialized `logits` (`[batch, seq, vocab]`), for tests.
     pub fn pool(
         &self,
         logits: &Tensor,
@@ -976,7 +856,6 @@ mod tests {
         (model, pooling, cfg)
     }
 
-    /// Right-pad `rows` into an id tensor.
     fn pad(model: &ModernBertMlm, rows: &[Vec<u32>]) -> Tensor {
         let seq = rows.iter().map(Vec::len).max().unwrap();
         let mut flat = Vec::new();
@@ -1000,8 +879,6 @@ mod tests {
             .collect()
     }
 
-    /// Right-pad `rows` and encode them with the production path
-    /// ([`ModernBertMlm::splade`]: chunked decoder + pooling).
     fn run(
         model: &ModernBertMlm,
         pooling: &SpladePooling,
@@ -1058,9 +935,6 @@ mod tests {
 
     #[test]
     fn sliding_window_changes_the_result_for_a_long_input() {
-        // Sanity that the fixture exercises the window: the 40-token row is
-        // longer than local_attention (8), so a model treating every layer as
-        // global must disagree with the reference on it.
         let (model, pooling, cfg) = load_model(DType::F32);
         let golden: Golden =
             serde_json::from_slice(&std::fs::read(fixture_dir().join("golden.json")).unwrap())
@@ -1119,8 +993,6 @@ mod tests {
 
     #[test]
     fn attention_tiling_does_not_change_the_result() {
-        // Tiles of 1, 3 and 7 query rows split the 40-token row into many
-        // blocks; the reference ran it in one piece.
         let (model, pooling, cfg) = load_model(DType::F32);
         let golden: Golden =
             serde_json::from_slice(&std::fs::read(fixture_dir().join("golden.json")).unwrap())
@@ -1153,7 +1025,6 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("positions"), "{error}");
     }
-    /// Logits `[1, seq, vocab]` from host rows.
     fn logits_of(rows: &[&[f32]]) -> Tensor {
         let vocab = rows[0].len();
         let flat: Vec<f32> = rows.iter().flat_map(|row| row.iter().copied()).collect();
@@ -1179,8 +1050,6 @@ mod tests {
 
     #[test]
     fn pooling_applies_shift_relu_log1p_and_takes_the_max_over_positions() {
-        // vocab of 3, two positions; shift 1. Term 0: max(3-1, 0-1) -> log(3).
-        // Term 1 never clears the shift -> absent. Term 2: max(1.5-1, 4-1) -> log(4).
         let pooling = pooling_with(1.0, &[], &[], None);
         let logits = logits_of(&[&[3.0, 0.5, 1.5], &[0.0, 0.9, 4.0]]);
         let dense = pooling.pool(&logits, &[vec![5, 6]], 3).unwrap();
@@ -1191,9 +1060,6 @@ mod tests {
 
     #[test]
     fn prefix_positions_contribute_nothing_and_masked_terms_never_fire() {
-        // Position 0 holds the prefix token (id 9) with huge logits everywhere;
-        // term 2 is masked out of the vocabulary. Only position 1 may speak,
-        // and only through terms 0 and 1.
         let pooling = pooling_with(0.0, &[9], &[2], None);
         let logits = logits_of(&[&[50.0, 50.0, 50.0], &[1.0, 0.0, 30.0]]);
         let dense = pooling.pool(&logits, &[vec![9, 5]], 3).unwrap();
@@ -1204,7 +1070,6 @@ mod tests {
 
     #[test]
     fn positions_beyond_the_real_length_are_ignored() {
-        // Row is 1 real token + 1 padding position whose logits are huge.
         let pooling = pooling_with(0.0, &[], &[], None);
         let logits = logits_of(&[&[1.0, 0.0], &[99.0, 99.0]]);
         let dense = pooling.pool(&logits, &[vec![5]], 2).unwrap();
@@ -1214,7 +1079,6 @@ mod tests {
 
     #[test]
     fn canonical_fold_takes_the_max_weight_per_term() {
-        // Tokens 0 and 2 fold onto term 0, token 1 is term 1 (dimension 2).
         let pooling = pooling_with(0.0, &[], &[], Some(vec![0, 1, 0]));
         let logits = logits_of(&[&[1.0, 5.0, 3.0]]);
         let dense = pooling.pool(&logits, &[vec![5]], 3).unwrap();
@@ -1263,7 +1127,6 @@ mod tests {
 
     #[test]
     fn parses_the_real_kure_sparse_nano_config() {
-        // The shipped config carries both `norm_eps` and `layer_norm_eps`.
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/kure_sparse_nano/config.json");
         let cfg: ModernBertConfig = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -1297,10 +1160,6 @@ mod tests {
 
     #[test]
     fn pooling_matches_a_plain_reference_on_random_logits_and_masks() {
-        // Ragged rows (padding positions), a prefix token and masked terms,
-        // checked term by term against the formula written out in plain Rust:
-        // max over real, non-prefix positions of ln(1 + relu(logit - shift)),
-        // and nothing at all for a masked term.
         let (batch, seq, vocab) = (3usize, 9usize, 17usize);
         let mut state = 0x2545_F491_4F6C_DD1Du64;
         let mut next = || {
@@ -1338,12 +1197,6 @@ mod tests {
 
     #[test]
     fn packed_pooling_with_a_deferred_decoder_bias_matches_the_reference_formula() {
-        // Hidden states through a random decoder with bias, pooled over packed
-        // speaking positions in blocks of every size, against the reference
-        // written out in plain Rust: ln(1 + relu(max over real, non-prefix
-        // positions of (h . W + b) - shift)), nothing for a masked term, and
-        // nothing at all for a row with no speaking position (only the prefix
-        // token, or a single token that is the prefix).
         let (batch, seq, hidden, vocab) = (5usize, 9usize, 6usize, 13usize);
         let mut next = lcg(0x5851_F42D_4C95_7F2D);
         let states: Vec<f32> = (0..batch * seq * hidden).map(|_| next() * 2.0).collect();
@@ -1394,8 +1247,6 @@ mod tests {
 
     #[test]
     fn reproduces_the_huggingface_reference_on_metal() {
-        // Same golden as the CPU test, through the Metal kernels (fused
-        // LayerNorm, rope over [batch, seq, heads, dim], packed pooling).
         let Ok(metal) = Device::new_metal(0) else {
             eprintln!("no Metal device");
             return;
@@ -1421,8 +1272,6 @@ mod tests {
 
     #[test]
     fn row_blocking_of_the_logit_working_set_does_not_change_the_result() {
-        // Ragged rows in one batch, then the decoder + pooling cut into blocks of
-        // 1, 2, 5, 16 tokens and one block that holds everything.
         let (model, pooling, cfg) = load_model(DType::F32);
         let golden: Golden =
             serde_json::from_slice(&std::fs::read(fixture_dir().join("golden.json")).unwrap())
@@ -1484,8 +1333,6 @@ mod tests {
 
     #[test]
     fn fused_attention_matches_tiled_attention_with_padding_and_a_sliding_window() {
-        // Real head count and head_dim, a sequence longer than the 256-row
-        // tile, right padding on the second row and a sliding-window mask.
         let Ok(device) = Device::new_metal(0) else {
             eprintln!("no Metal device: the fused kernel is not available here");
             return;
@@ -1511,7 +1358,6 @@ mod tests {
         let tiled = attend(AttentionBackend::Tiled, &q, &k, &v, &mask, scale, 256).unwrap();
         let fused = attend(AttentionBackend::Sdpa, &q, &k, &v, &mask, scale, 256).unwrap();
         assert_eq!(tiled.dims(), fused.dims());
-        // Rows at or beyond a row's length are padding; only real rows are read.
         let real = |t: &Tensor| t.narrow(2, 0, 211).unwrap();
         let diff = max_abs_diff(&real(&tiled), &real(&fused));
         assert!(diff < 1e-4, "fused vs tiled attention differ by {diff}");
@@ -1525,12 +1371,10 @@ mod tests {
                 AttentionBackend::resolve(metal, 64, 128),
                 AttentionBackend::Sdpa
             );
-            // Head sizes the kernel is not built for.
             assert_eq!(
                 AttentionBackend::resolve(metal, 8, 128),
                 AttentionBackend::Tiled
             );
-            // A single query row takes the kernel's vector path, which has no mask.
             assert_eq!(
                 AttentionBackend::resolve(metal, 64, 1),
                 AttentionBackend::Tiled
@@ -1544,7 +1388,6 @@ mod tests {
 
     #[test]
     fn the_reported_attention_name_follows_the_backend_actually_used() {
-        // The tiny fixture has head_dim 8 and runs on CPU: tiled either way.
         assert_eq!(load_model(DType::F32).0.attention_name(), "tiled");
     }
 

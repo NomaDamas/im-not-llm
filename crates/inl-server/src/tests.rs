@@ -1,7 +1,3 @@
-//! Behavior of `inl serve` against fake engines on a real loopback socket:
-//! protocol shapes, prefixes, limits, idle exit, adoption, files, the
-//! programmatic lifecycle and the multimodal routes.
-
 use super::*;
 use inl_core::{DenseEngine, EngineInfo, InlError, Modality, MultimodalEngine, MultimodalInput};
 use inl_late::{LateEngine, MultiVector, Task};
@@ -11,14 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
 
-/// Embeds a text as `[len, first byte, 1]`; one token per whitespace word.
 #[derive(Default)]
 struct FakeEngine {
     seen: StdMutex<Vec<Vec<String>>>,
     delay: Option<Duration>,
     timeout: AtomicBool,
     loaded: AtomicBool,
-    /// Requests inside `embed` now, and the most there have been at once.
     active: AtomicUsize,
     peak: AtomicUsize,
 }
@@ -151,7 +145,6 @@ async fn tei_embed_returns_one_vector_per_input_in_order() {
     let (status, body) = post(&format!("{}/embed", h.url), json!({"inputs": ["a", "bb"]})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!([[1.0, 97.0, 0.5], [2.0, 98.0, 0.5]]));
-    // A bare string is one input.
     let (status, body) = post(&format!("{}/embed", h.url), json!({"inputs": "c"})).await;
     assert_eq!((status, body), (200, json!([[1.0, 99.0, 0.5]])));
 }
@@ -254,7 +247,7 @@ async fn openai_model_must_name_the_served_model() {
 #[tokio::test]
 async fn inputs_over_the_context_are_rejected_unless_truncation_is_requested() {
     let h = spawn().await;
-    let long = "w w w w w"; // 5 tokens > max_length 4
+    let long = "w w w w w";
     let (status, body) = post(&format!("{}/embed", h.url), json!({"inputs": ["a", long]})).await;
     assert_eq!(status, 413, "{body}");
     let message = body["error"].as_str().unwrap();
@@ -279,7 +272,6 @@ async fn inputs_over_the_context_are_rejected_unless_truncation_is_requested() {
         .as_str()
         .unwrap()
         .contains("maximum context length"));
-    // The prefix counts against the context: "Q: w w" is 3 words <= 4, "Q: w w w w" is 5.
     let (status, _) = post(
         &format!("{}/embed", h.url),
         json!({"inputs": ["w w w w"], "input_type": "query"}),
@@ -375,7 +367,6 @@ async fn health_reports_the_loaded_model_and_build() {
     assert_eq!(body["build"]["version"], env!("CARGO_PKG_VERSION"));
     assert!(body["build"]["features"].is_array());
 
-    // An embedding request bumps the counter in `/health`.
     post(&format!("{}/embed", h.url), json!({"inputs": ["a"]})).await;
     let body: Value = reqwest::get(format!("{}/health", h.url))
         .await
@@ -407,16 +398,12 @@ async fn admin_unload_releases_the_model_and_admin_shutdown_stops_the_server() {
     assert_eq!(reason, StopReason::Signal);
 }
 
-/// Request bodies waiting on the model each hold a few times their size in
-/// memory; the server admits only a bounded number of bytes of them at once
-/// and leaves the rest unread on their sockets.
 #[tokio::test]
 async fn concurrent_large_requests_are_admitted_within_the_body_budget() {
     let engine = FakeEngine {
         delay: Some(Duration::from_millis(150)),
         ..FakeEngine::default()
     };
-    // 64 KiB bodies, a budget of four of them.
     let h = spawn_with(engine, |_| {}).await;
     let client = reqwest::Client::new();
     let text = "x".repeat(60 * 1024);
@@ -468,14 +455,12 @@ async fn idle_timeout_stops_the_server_but_not_during_a_request() {
         delay: Some(Duration::from_millis(700)),
         ..FakeEngine::default()
     };
-    // Built first: constructing a client can take longer than the timeout.
     let client = reqwest::Client::new();
     let h = spawn_with(engine, |o| {
         o.idle_timeout = Some(Duration::from_millis(300))
     })
     .await;
     let started = Instant::now();
-    // The request outlasts the idle timeout; it must still complete.
     let response = client
         .post(format!("{}/embed", h.url))
         .json(&json!({"inputs": ["a"]}))
@@ -484,7 +469,6 @@ async fn idle_timeout_stops_the_server_but_not_during_a_request() {
         .unwrap();
     assert_eq!(response.status().as_u16(), 200);
     assert!(started.elapsed() >= Duration::from_millis(700));
-    // Health probes do not keep the server alive.
     let probe = h.url.clone();
     tokio::spawn(async move {
         loop {
@@ -609,8 +593,6 @@ fn instance_key_follows_what_changes_the_vectors() {
     assert!(instance_key(&empty).is_err());
 }
 
-// ---- programmatic lifecycle --------------------------------------------------
-
 #[tokio::test]
 async fn daemon_spawn_serves_then_stops_and_removes_its_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -647,7 +629,6 @@ async fn daemon_client_discover_probe_wait_unload_and_stop() {
     let ready = client.wait_ready(Duration::from_secs(5)).await.unwrap();
     assert_eq!(ready.status, "ok");
     assert!(client.probe().await.is_some());
-    // The wrong instance is not adopted.
     assert!(DaemonClient::discover(dir.path(), "other")
         .unwrap()
         .probe()
@@ -695,14 +676,10 @@ async fn daemon_spawn_adopts_an_already_serving_instance() {
     assert_eq!(adopted.url(), serving.url());
     assert_eq!(adopted.health().model_id, "Fake/Model-1");
 
-    // Stopping the adopted handle shuts the owner down over HTTP.
     adopted.stop().await.unwrap();
     assert_eq!(serving.wait().await.unwrap(), StopReason::Signal);
 }
 
-// ---- sparse (SPLADE) engine: POST /embed_sparse ------------------------------
-
-/// Encodes a text as one term per distinct byte: `{byte: 1 + position-in-text-order}`.
 #[derive(Default)]
 struct FakeSparse {
     seen: StdMutex<Vec<Vec<String>>>,
@@ -795,7 +772,6 @@ async fn embed_sparse_returns_tei_index_value_rows_in_order() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    // 'a' = 97 weight 1, 'b' = 98 weight 2 ; second text: 'b' weight 1.
     assert_eq!(
         body,
         json!([
@@ -833,7 +809,7 @@ async fn embed_sparse_applies_prefixes_only_with_input_type_and_enforces_the_con
         ]
     );
 
-    let long = "w w w w w"; // 5 tokens > max_length 4
+    let long = "w w w w w";
     let (status, body) = post(
         &format!("{}/embed_sparse", h.url),
         json!({"inputs": [long]}),
@@ -906,8 +882,6 @@ async fn a_sparse_server_serves_openai_embeddings_as_sparse_index_value_rows() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    // Same vectors as /embed_sparse, wrapped in the OpenAI envelope; two one-word
-    // inputs, so usage counts two prompt tokens.
     assert_eq!(
         body,
         json!({
@@ -922,14 +896,12 @@ async fn a_sparse_server_serves_openai_embeddings_as_sparse_index_value_rows() {
             "usage": {"prompt_tokens": 2, "total_tokens": 2},
         })
     );
-    // base64 packs a dense float vector; there is none for sparse rows.
     let (status, body) = post(
         &url,
         json!({"model": "Fake/Sparse-1", "input": "a", "encoding_format": "base64"}),
     )
     .await;
     assert_eq!(status, 400, "{body}");
-    // A model that is not the one served is still rejected.
     let (status, _) = post(
         &url,
         json!({"model": "text-embedding-3-small", "input": "a"}),
@@ -948,7 +920,6 @@ async fn a_dense_server_reports_kind_dense_and_has_no_embed_sparse() {
         .await
         .unwrap();
     assert_eq!(health["kind"], "dense");
-    // axum's default 404 has an empty body, so check the status directly.
     for route in ["/embed_sparse", "/embed_multimodal"] {
         let response = reqwest::Client::new()
             .post(format!("{}{route}", h.url))
@@ -997,17 +968,11 @@ fn sparse_instance_key_differs_from_a_dense_one_and_tracks_vector_inputs() {
     let mut other = sparse.clone();
     other.max_length = Some(512);
     assert_ne!(key, instance_key(&other).unwrap());
-    // Batching knobs and prefixes do not change the vectors.
     let mut multimodal = sparse.clone();
     multimodal.kind = EngineKind::Multimodal;
     assert!(instance_key(&multimodal).unwrap().contains("-multimodal-"));
 }
 
-// ---- multimodal engine: POST /embed_multimodal -------------------------------
-
-/// Embeds each input as `[text len, image count, 1]`; records what it saw.
-/// An image whose bytes are `bad` is refused as the real engine refuses media
-/// it cannot decode.
 #[derive(Default)]
 struct FakeMultimodal {
     seen: StdMutex<Vec<Vec<MultimodalInput>>>,
@@ -1114,7 +1079,6 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 impl MultimodalHarness {
-    /// Signal and await the server so the test leaves nothing running.
     async fn shutdown(self) {
         self.stop.notify_one();
         let _ = self.stopped.await;
@@ -1143,7 +1107,6 @@ async fn embed_multimodal_returns_embeddings_model_and_dimensions() {
     let seen = h.engine.seen.lock().unwrap().clone();
     assert_eq!(seen[0][1].images.len(), 1);
     assert_eq!(seen[0][1].images[0].bytes, vec![1, 2, 3, 4]);
-    // The multimodal kind is reported by `/health`.
     let health: Value = reqwest::get(format!("{}/health", h.url))
         .await
         .unwrap()
@@ -1160,26 +1123,20 @@ async fn embed_multimodal_validates_base64_modalities_and_limits() {
     let h = spawn_multimodal(FakeMultimodal::text_only()).await;
     let url = format!("{}/embed_multimodal", h.url);
 
-    // Undecodable base64 is a 400.
     let (status, body) = post(&url, json!({"inputs": [{"images": ["not base64!!"]}]})).await;
     assert_eq!(status, 400, "{body}");
 
-    // A modality the engine does not list is a 422.
     let (status, body) = post(&url, json!({"inputs": [{"images": [b64(&[1, 2, 3])]}]})).await;
     assert_eq!(status, 422, "{body}");
     assert!(body["error"].as_str().unwrap().contains("image"));
 
-    // An input with neither text nor media is a 422.
     let (status, _) = post(&url, json!({"inputs": [{}]})).await;
     assert_eq!(status, 422);
 
-    // Too many inputs is a 413.
     let many: Vec<Value> = (0..9).map(|_| json!({"text": "x"})).collect();
     assert_eq!(post(&url, json!({"inputs": many})).await.0, 413);
-    // Empty is a 422.
     assert_eq!(post(&url, json!({"inputs": []})).await.0, 422);
 
-    // A text input still works and reports the prefix is applied.
     let url_q = format!("{}/embed_multimodal", h.url);
     let (status, _) = post(
         &url_q,
@@ -1188,8 +1145,6 @@ async fn embed_multimodal_validates_base64_modalities_and_limits() {
     .await;
     assert_eq!(status, 200);
 
-    // The TEI `/embed` route on a multimodal server embeds text and enforces
-    // the same limits.
     assert_eq!(
         post(&format!("{}/embed", h.url), json!({"inputs": []}))
             .await
@@ -1217,7 +1172,6 @@ async fn openai_embeddings_accept_media_items_on_a_multimodal_server() {
     assert_eq!(body["data"][0]["embedding"], json!([5.0, 0.0, 1.0]));
     assert_eq!(body["data"][1]["embedding"], json!([0.0, 1.0, 1.0]));
 
-    // An item type the engine does not list is a 400 in the OpenAI shape.
     let (status, body) = post(
         &format!("{}/v1/embeddings", h.url),
         json!({"model": "Fake/Multimodal-1", "input": [{"type": "video", "data": b64(&[1])}]}),
@@ -1250,11 +1204,6 @@ async fn media_the_engine_cannot_decode_is_a_client_error() {
     h.shutdown().await;
 }
 
-// ---- discovery without knowing the serve flags --------------------------------
-
-/// A server started with `--device metal --dtype f32` must be found by a
-/// client that only knows the model and kind: the lifecycle commands cannot be
-/// required to repeat every serve flag.
 #[tokio::test]
 async fn find_instances_locates_a_server_by_model_and_kind_alone() {
     let root = tempfile::tempdir().unwrap();
@@ -1276,7 +1225,6 @@ async fn find_instances_locates_a_server_by_model_and_kind_alone() {
     .await
     .unwrap();
 
-    // A different kind and a different model must not match.
     let found = find_instances(root.path(), "Fake/Multimodal-1", EngineKind::Multimodal).await;
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].instance, instance);
@@ -1305,7 +1253,6 @@ async fn find_instances_ignores_stale_state_dirs_whose_server_is_gone() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("org-model-aaaaaaaaaaaa");
     std::fs::create_dir_all(&dir).unwrap();
-    // A crashed server left its files behind; nothing listens on this port.
     std::fs::write(dir.join("port"), "1").unwrap();
     std::fs::write(dir.join("host"), "127.0.0.1").unwrap();
     assert!(find_instances(root.path(), "org/model", EngineKind::Dense)
@@ -1313,10 +1260,6 @@ async fn find_instances_ignores_stale_state_dirs_whose_server_is_gone() {
         .is_empty());
 }
 
-/// A state directory already names one server, so a client built from it alone
-/// must reach that server whatever instance key it was started under: the
-/// lifecycle commands do not know (and must not have to repeat) its device,
-/// dtype or attention.
 #[tokio::test]
 async fn client_from_a_state_dir_alone_reaches_the_server_it_names() {
     let dir = tempfile::tempdir().unwrap();
@@ -1335,10 +1278,6 @@ async fn client_from_a_state_dir_alone_reaches_the_server_it_names() {
     assert!(DaemonClient::from_state_dir(dir.path()).is_none());
 }
 
-// ---- late-interaction (multi-vector) engine: POST /embed ---------------------
-
-/// Encodes a text as one `[byte, task]` row per byte; `task` is 0 for a
-/// query and 1 for a document.
 #[derive(Default)]
 struct FakeLate {
     seen: StdMutex<Vec<(Task, Vec<String>)>>,
@@ -1423,7 +1362,6 @@ async fn spawn_late(engine: FakeLate) -> LateHarness {
 #[tokio::test]
 async fn late_embed_returns_token_vectors_per_input_in_order_with_each_role_encoded_as_its_task() {
     let h = spawn_late(FakeLate::default()).await;
-    // The ClawGallery VDR client's request: queries and documents may mix.
     let (status, body) = post(
         &format!("{}/embed", h.url),
         json!({
@@ -1450,8 +1388,6 @@ async fn late_embed_returns_token_vectors_per_input_in_order_with_each_role_enco
             ],
         })
     );
-    // Raw text reaches the engine (it adds the checkpoint's prompts), one
-    // call per task.
     let mut seen = h.engine.seen.lock().unwrap().clone();
     seen.sort_by_key(|(task, _)| task.as_str());
     assert_eq!(
@@ -1461,7 +1397,6 @@ async fn late_embed_returns_token_vectors_per_input_in_order_with_each_role_enco
             (Task::Query, vec!["c".to_string()]),
         ]
     );
-    // `model` and `dimensions` are optional.
     let (status, body) = post(
         &format!("{}/embed", h.url),
         json!({"inputs": [{"kind": "text", "role": "query", "value": "c"}]}),
@@ -1479,7 +1414,6 @@ async fn late_embed_rejects_what_it_cannot_serve_and_keeps_serving() {
     let url = format!("{}/embed", h.url);
     let item = |kind: &str, role: &str| json!({"kind": kind, "role": role, "value": "x"});
     let cases = [
-        // Another model or width: the caller's index would mix vector spaces.
         (
             json!({"model": "vidore/colqwen2-v1.0", "inputs": [item("text", "query")]}),
             400,
@@ -1488,7 +1422,6 @@ async fn late_embed_rejects_what_it_cannot_serve_and_keeps_serving() {
             json!({"dimensions": 128, "inputs": [item("text", "query")]}),
             400,
         ),
-        // A text encoder has no image tower.
         (json!({"inputs": [item("image", "document")]}), 422),
         (json!({"inputs": [item("text", "passage")]}), 422),
         (json!({"inputs": []}), 422),
@@ -1577,7 +1510,6 @@ async fn a_restarted_instance_comes_back_on_the_port_it_used_before() {
     let first = start_in(dir.path(), 0).await;
     let port = first.health().port;
     first.run_until(async {}).await.unwrap();
-    // The discovery files are gone after a clean stop, the remembered port is not.
     assert!(!dir.path().join("port").exists());
     let second = start_in(dir.path(), 0).await;
     assert_eq!(second.health().port, port);
@@ -1605,7 +1537,6 @@ async fn a_remembered_port_that_is_taken_falls_back_to_a_free_one() {
     let first = start_in(dir.path(), 0).await;
     let remembered = first.health().port;
     first.run_until(async {}).await.unwrap();
-    // Someone else now holds the remembered port.
     let squatter = std::net::TcpListener::bind(("127.0.0.1", remembered)).unwrap();
     let second = start_in(dir.path(), 0).await;
     let port = second.health().port;

@@ -1,14 +1,3 @@
-//! Deadline for non-cancellable blocking work (native model forward passes).
-//!
-//! `spawn_blocking` tasks cannot be aborted: dropping the join handle leaves
-//! the thread running. A stuck candle/Metal kernel therefore wedges its
-//! thread — and the model mutex it holds — for good. [`BatchDeadline`]
-//! bounds how long the *caller* waits and remembers that a thread was
-//! abandoned, so later calls fail fast instead of queueing behind it. The
-//! stuck thread only goes away with the process, which is why callers exit
-//! with a distinct code ([`InlError::Timeout`]) and rely on the sync
-//! resume log to continue.
-
 use crate::error::{InlError, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -25,7 +14,6 @@ impl BatchDeadline {
         }
     }
 
-    /// Fail fast if an earlier call already abandoned a stuck thread.
     pub fn ensure_healthy(&self, what: &str) -> Result<()> {
         if self.wedged.load(Ordering::Acquire) {
             return Err(InlError::Timeout(format!(
@@ -35,10 +23,6 @@ impl BatchDeadline {
         Ok(())
     }
 
-    /// Run `task` on the blocking pool and wait at most `budget`.
-    ///
-    /// `what` names the work in the error message. After one expiry every
-    /// later call returns [`InlError::Timeout`] without running `task`.
     pub async fn run<T, F>(&self, what: &str, budget: Duration, task: F) -> Result<T>
     where
         T: Send + 'static,

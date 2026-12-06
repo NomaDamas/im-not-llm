@@ -1,8 +1,3 @@
-//! Stage 2 golden: the vision tower output and the projected soft tokens match
-//! the reference. Needs the cached `google/embeddinggemma-2` weights, so it is
-//! `#[ignore]`d; run it with
-//! `HF_HOME=... cargo test -p inl-vision --release --test vision -- --ignored`.
-
 mod common;
 
 use candle_core::{DType, Device, Tensor};
@@ -22,9 +17,6 @@ pub fn load_tower(device: &Device, dtype: DType) -> VisionTower {
     VisionTower::new(cfg, 512, vb).unwrap()
 }
 
-/// Build the `[1, max_patches, ...]` input tensors for one image, plus the host
-/// padding flags the pooler now reads. The host `(x, y)` positions are already
-/// owned by the `PreprocessedImage`, so the caller borrows those.
 pub fn inputs(pre: &PreprocessedImage, device: &Device) -> (Tensor, Tensor, Tensor, Vec<f32>) {
     let pixels = Tensor::from_slice(&pre.pixel_values, (1, pre.max_patches, 768), device)
         .unwrap()
@@ -97,7 +89,6 @@ fn vision_tower_matches_the_reference() {
             image.name
         );
 
-        // Soft tokens: the projected features.
         let soft = tower.embed_vision(&output.hidden).unwrap();
         let soft_rows: Vec<Vec<f32>> = soft.to_vec2().unwrap();
         assert_eq!(

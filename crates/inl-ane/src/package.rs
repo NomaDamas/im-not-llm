@@ -1,12 +1,3 @@
-//! Model packages: where they come from, what they hold, and turning one into
-//! a compiled Core ML model on this Mac.
-//!
-//! A package is a directory with `manifest.json` (function signatures and
-//! every file's size and sha256), the text `.mlpackage`, the token table, the
-//! tokenizer and a self-test. Known models resolve to a Hub repo pinned at a
-//! commit and to the sha256 of that commit's manifest, so every byte that runs
-//! is checked against a hash compiled into this crate.
-
 use crate::layout::Family;
 use crate::vision::{VisionManifest, POSITION_TABLE_FILE};
 use inl_core::hub::hf_repo_at;
@@ -17,30 +8,19 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// A model this crate has a pinned package for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownPackage {
-    /// The original checkpoint id callers name (`--model`).
     pub model: &'static str,
-    /// Hub repo of the Core ML package.
     pub repo: &'static str,
     pub revision: &'static str,
     pub manifest_sha256: &'static str,
     pub family: Family,
-    /// Served on the Neural Engine when the caller names no device on Apple
-    /// silicon. EmbeddingGemma 2 is opt-in: this project keeps it out of
-    /// fp16 unless asked for.
     pub default_on_apple: bool,
 }
 
-/// Packages by model; the package repo id resolves too.
 pub const KNOWN_PACKAGES: &[KnownPackage] = &[
     KnownPackage {
         model: "google/embeddinggemma-2",
-        // ANERun's package, text and image halves
-        // (https://github.com/junmo-kim/ANERun). The Hub repo keeps one commit:
-        // the previous pin (e97c928) no longer resolves there, so a machine
-        // without it cached could not fetch the package at all.
         repo: "junmo-k/embeddinggemma-2-ane",
         revision: "97558c0a567bd56e04f1a9945d69a16e1628587b",
         manifest_sha256: "91ff64fc39cec9a55ea51eeab8440425093728df57b20770f04fe55989231d6e",
@@ -49,7 +29,6 @@ pub const KNOWN_PACKAGES: &[KnownPackage] = &[
     },
     KnownPackage {
         model: "Qwen/Qwen3-Embedding-0.6B",
-        // Built by `scripts/ane/build_qwen3.py`.
         repo: "NomaDamas/qwen3-embedding-0.6b-ane",
         revision: "7011f9648c165a57e0c305346e469461e985d8c1",
         manifest_sha256: "8e68df2b9d34a13f984a32ed74dbfdbe5788e0c6ee867e790f6a6f2051fd50d9",
@@ -58,7 +37,6 @@ pub const KNOWN_PACKAGES: &[KnownPackage] = &[
     },
     KnownPackage {
         model: "nlpai-lab/KURE-Sparse-nano",
-        // Built by `scripts/ane/build_modernbert_splade.py`.
         repo: "NomaDamas/kure-sparse-nano-ane",
         revision: "909661c27dcc84835068185d9aca3e5e7d13d52b",
         manifest_sha256: "f4182ca49fa5d2e1cac10ec29d7c3ac46663c9f60413f9b1a9449fcbcb2c6069",
@@ -73,9 +51,6 @@ pub(crate) fn known(id: &str) -> Option<&'static KnownPackage> {
         .find(|package| package.model == id || package.repo == id)
 }
 
-/// The family of the package `id` names (a known model, its package repo, or
-/// a local package directory), without downloading anything; `None` when it
-/// names no package.
 pub(crate) fn family_of(id: &str) -> Result<Option<Family>> {
     if let Some(known) = known(id) {
         return Ok(Some(known.family));
@@ -94,7 +69,6 @@ pub(crate) struct Manifest {
     pub token_table: TokenTableSpec,
     pub packages: BTreeMap<String, PackageSpec>,
     pub files: Vec<FileSpec>,
-    /// The image half of a multimodal package (absent in a text-only one).
     #[serde(default)]
     pub vision: Option<VisionManifest>,
 }
@@ -142,33 +116,25 @@ pub(crate) struct FileSpec {
     pub sha256: String,
 }
 
-/// One half of a package, hashed and compiled on its own: a text-only user
-/// never fetches, hashes or compiles the vision half.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Part {
-    /// The text `.mlpackage`, token table, tokenizer and self-test.
     Text,
-    /// The vision `.mlpackage` and the position table.
     Vision,
 }
 
-/// A resolved package: its files are present under `root`.
 pub(crate) struct Package {
     pub root: PathBuf,
     pub manifest: Manifest,
     pub manifest_sha256: String,
     pub family: Family,
-    /// The caller serves images: the vision half is part of the package.
     pub with_vision: bool,
 }
 
 impl Package {
-    /// The text package of the manifest.
     pub(crate) fn text(&self) -> &PackageSpec {
         &self.manifest.packages[self.family.package_name()]
     }
 
-    /// The vision section of the manifest.
     pub(crate) fn vision(&self) -> Result<&VisionManifest> {
         self.manifest.vision.as_ref().ok_or_else(|| {
             InlError::Config(format!(
@@ -178,7 +144,6 @@ impl Package {
         })
     }
 
-    /// The vision `.mlpackage` of the manifest.
     pub(crate) fn vision_package(&self) -> Result<&PackageSpec> {
         let name = &self.vision()?.package;
         self.manifest.packages.get(name).ok_or_else(|| {
@@ -193,11 +158,6 @@ impl Package {
         self.root.join(name)
     }
 
-    /// The files of one half of the package. The text half is the text
-    /// `.mlpackage`, token table, tokenizer, self-test and a SPLADE package's
-    /// pooling; the vision half is the vision `.mlpackage` and the position
-    /// table. A prebuilt `.mlmodelc` is never read: it is compiled for
-    /// another OS build.
     pub(crate) fn part_files(&self, part: Part) -> Vec<&FileSpec> {
         match part {
             Part::Text => {
@@ -235,8 +195,6 @@ impl Package {
         }
     }
 
-    /// Every file this caller reads: the text half, plus the vision half
-    /// when it serves images.
     pub(crate) fn needed_files(&self) -> Vec<&FileSpec> {
         let mut files = self.part_files(Part::Text);
         if self.with_vision {
@@ -246,8 +204,6 @@ impl Package {
     }
 }
 
-/// A SPLADE package's pooling: the checkpoint's `ShiftedTopKSpladePooling`
-/// `config.json` (prefix tokens, masked vocabulary, canonical fold).
 pub(crate) const SPLADE_POOLING_FILE: &str = "splade_pooling.json";
 
 fn parse_manifest(path: &Path) -> Result<(Manifest, String, Family)> {
@@ -278,10 +234,6 @@ fn parse_manifest(path: &Path) -> Result<(Manifest, String, Family)> {
     Ok((manifest, sha, family))
 }
 
-/// Find the package for `id` (a known model, its package repo, or a local
-/// package directory) and make its files present. When `with_vision` is true
-/// the package must carry a vision section and its vision files are fetched
-/// too. Blocking: may download.
 pub(crate) fn resolve(id: &str, cache_dir: PathBuf, with_vision: bool) -> Result<Package> {
     let local = Path::new(id);
     if local.is_dir() {
@@ -370,9 +322,6 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Check every file of `part` against the manifest: the size always, the
-/// sha256 unless `sizes_only` (a stamp says this manifest's part was hashed
-/// before).
 pub(crate) fn verify(package: &Package, part: Part, sizes_only: bool) -> Result<()> {
     for file in package.part_files(part) {
         let path = package.path(&file.path);
@@ -396,8 +345,6 @@ pub(crate) fn verify(package: &Package, part: Part, sizes_only: bool) -> Result<
     Ok(())
 }
 
-/// Where this package's compiled model lives: one directory per manifest, so
-/// a new package revision never reuses an old compile.
 pub(crate) fn compiled_dir(package: &Package, cache_dir: &Path) -> PathBuf {
     cache_dir.join("ane").join(format!(
         "{}-{}",
@@ -425,7 +372,6 @@ pub(crate) fn materialize(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Recursive copy of a plain directory tree.
 pub(crate) fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -500,14 +446,11 @@ mod tests {
             false,
         )
         .unwrap();
-        // Same size: only the hash catches it.
         verify(&package, Part::Text, true).unwrap();
         let error = verify(&package, Part::Text, false).unwrap_err().to_string();
         assert!(error.contains("weight.bin"), "{error}");
     }
 
-    /// `write_package` plus the vision half: its `.mlpackage`, the position
-    /// table and a `vision` manifest section.
     fn write_vision_package(dir: &Path, vision_weights: &[u8], claimed: &[u8]) {
         write_package(dir, b"weights", b"weights");
         let mlpackage = dir.join("EmbeddingGemma2Vision.mlpackage");
@@ -549,7 +492,6 @@ mod tests {
         let wanted = names(&with_vision);
         assert!(wanted.contains(&"EmbeddingGemma2Vision.mlpackage/weight.bin".to_string()));
         assert!(wanted.contains(&"position_embeddings.f16".to_string()));
-        // The text half is the same in both.
         assert!(wanted.contains(&"EmbeddingGemma2Text.mlpackage/weight.bin".to_string()));
         assert_eq!(with_vision.vision().unwrap().budgets(), [70]);
         assert_eq!(
@@ -578,7 +520,6 @@ mod tests {
         write_vision_package(dir.path(), b"PIXELS", b"pixels");
         let package =
             resolve(dir.path().to_str().unwrap(), dir.path().join("cache"), true).unwrap();
-        // The text half is intact; only the vision part fails, and only on the hash.
         verify(&package, Part::Text, false).unwrap();
         verify(&package, Part::Vision, true).unwrap();
         let error = verify(&package, Part::Vision, false)

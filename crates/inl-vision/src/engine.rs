@@ -1,14 +1,3 @@
-//! The EmbeddingGemma 2 multimodal embedder: image, video and audio soft
-//! tokens interleaved into the text tower, behind [`MultimodalEngine`].
-//!
-//! The text tower is `inl-text`'s EmbeddingGemma 2 (its `language_model.*`
-//! weights, mean pooling, `512 -> 768` projection, L2 norm). This module adds
-//! the vision tower (`vision_tower.*`, `embed_vision.*`), the audio tower
-//! (`audio_tower.*`, `embed_audio.*`), the `<|image|>` / `<|video|>` /
-//! `<|audio|>` placeholder expansion the reference processor performs, and the
-//! `masked_scatter` merge that overwrites the placeholder rows with the soft
-//! tokens.
-
 use crate::audio::{self, AudioConfig, AudioFeatures, AudioTower};
 use crate::preprocess::{self, PreprocessedImage};
 use crate::video;
@@ -28,65 +17,33 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 
-/// Model context length in tokens.
 const DEFAULT_MAX_LENGTH: usize = 8192;
-/// Default vision token budget per image.
 const DEFAULT_MAX_SOFT_TOKENS: usize = 280;
-/// Default vision token budget per video frame.
 const DEFAULT_VIDEO_MAX_SOFT_TOKENS: usize = 140;
-/// Default number of inputs in one batch.
 const DEFAULT_BATCH_SIZE: usize = 8;
-/// Default cap on padded tokens per forward pass.
 const DEFAULT_MAX_BATCH_TOKENS: usize = 8192;
-/// Default deadline for one forward pass, in seconds.
 const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Matryoshka output sizes EmbeddingGemma 2 was trained for.
 const MATRYOSHKA_DIMS: [usize; 4] = [128, 256, 512, 768];
 
-/// The full output dimension of the checkpoint.
 const FULL_DIM: usize = 768;
 
-/// Settings for a [`MultimodalEmbedder`], with builder-style setters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MultimodalOptions {
-    /// A Hugging Face repo id or a local model directory.
     pub id: String,
-    /// Compute device; `Auto` is Metal on macOS, else CUDA if built, else CPU.
     pub device: DeviceSpec,
-    /// Weight precision; only `f32` and `bf16` are accepted.
     pub dtype: Option<DtypeSpec>,
     pub attention: AttentionRequest,
-    /// Query rows per tiled-attention block for the vision tower. `None` takes
-    /// the `INL_VISION_ATTENTION_TILE` environment override or the default
-    /// (`256`). Only the tiled path reads it; the Metal fused path ignores it.
     pub vision_attention_tile: Option<usize>,
-    /// Model context length in tokens.
     pub max_length: usize,
-    /// Soft-token budget per image (one of 70, 140, 280, 560, 1120).
     pub max_soft_tokens: usize,
-    /// Soft-token budget per video frame (one of 70, 140, 280, 560, 1120).
     pub video_max_soft_tokens: usize,
-    /// Frames per second captured from a video.
     pub video_fps: f64,
-    /// Towers to load besides the text tower (always loaded): `None` loads
-    /// every tower the checkpoint has. Leaving out both image and video skips
-    /// the vision tower and its weights; leaving out audio skips the audio
-    /// tower. A modality left out is rejected as input.
     pub modalities: Option<Vec<Modality>>,
-    /// Matryoshka output dimension (one of 128, 256, 512, 768).
     pub output_dim: Option<usize>,
-    /// Items per forward pass: inputs per text-tower pass, images/frames per
-    /// vision-tower pass.
     pub batch_size: usize,
-    /// Cap on padded tokens (`items x longest item`) per forward pass; the
-    /// vision tower counts real patches (up to `9 x` the soft-token budget
-    /// per image). An item over the cap runs alone.
     pub max_batch_tokens: usize,
-    /// Deadline for one forward pass, in seconds. A pass that overruns keeps
-    /// its thread, so every later call fails fast until the process restarts.
     pub timeout_seconds: u64,
-    /// Directory for cached model files; `None` uses the shared cache.
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -133,8 +90,6 @@ impl MultimodalOptions {
         self
     }
 
-    /// Set the vision tower's tiled-attention query tile (ignored by the Metal
-    /// fused path). Must be positive.
     pub fn with_vision_attention_tile(mut self, tile: usize) -> Self {
         self.vision_attention_tile = Some(tile);
         self
@@ -204,13 +159,10 @@ impl MultimodalOptions {
     }
 }
 
-/// Which placeholder a media kind uses; indexes [`SpecialTokens::kinds`].
 const IMAGE: usize = 0;
 const VIDEO: usize = 1;
 const AUDIO: usize = 2;
 
-/// One media kind's placeholder token, the tokens bracketing an expanded
-/// block of it, and the placeholder's id.
 struct Placeholder {
     token: String,
     open: String,
@@ -219,14 +171,11 @@ struct Placeholder {
 }
 
 impl Placeholder {
-    /// `open` + `count` placeholder tokens + `close`.
     fn block(&self, count: usize) -> String {
         format!("{}{}{}", self.open, self.token.repeat(count), self.close)
     }
 }
 
-/// The special tokens the placeholder expansion needs, by [`IMAGE`],
-/// [`VIDEO`] and [`AUDIO`].
 struct SpecialTokens {
     kinds: [Placeholder; 3],
 }
@@ -275,12 +224,9 @@ impl SpecialTokens {
     }
 }
 
-/// Everything the forward pass needs, built once per load.
 struct Loaded {
     text: inl_text::Gemma2Embedder,
-    /// `None` when neither images nor video were asked for.
     vision: Option<VisionTower>,
-    /// `None` when audio was not asked for.
     audio: Option<AudioTower>,
     tokenizer: Tokenizer,
     tokens: SpecialTokens,
@@ -315,7 +261,6 @@ impl Loaded {
         let cache = model_cache_dir(options.cache_dir.as_deref());
         let source = ModelSource::resolve(&options.id, cache.clone())?;
 
-        // Text tower: reuse inl-text's loader (same weights, same lifecycle).
         let text = inl_text::Gemma2Embedder::from_hf(&inl_text::LoadOptions {
             repo_id: &options.id,
             default_cache_dir: cache,
@@ -389,8 +334,6 @@ impl Loaded {
             dimension: options.output_dim.unwrap_or(FULL_DIM),
             dtype: dtype_name(dtype).to_string(),
             device: device_label(&device),
-            // The vision tower's is the one choice made; the text tower's
-            // EmbeddingGemma 2 attention is always eager.
             attention: match vision.as_ref().map(VisionTower::attention_impl) {
                 Some(AttentionImpl::MetalSdpa) => "fused",
                 Some(AttentionImpl::Tiled) => "tiled",
@@ -414,9 +357,6 @@ impl Loaded {
         })
     }
 
-    /// Decode every image, video frame and audio clip of `inputs` (CPU work:
-    /// image decoding, resampling, `ffmpeg`, log-mel), recording where each
-    /// input's media sit.
     fn decode_media(&self, inputs: &[MultimodalInput]) -> Result<DecodedMedia> {
         let mut decoded = DecodedMedia {
             items: Vec::new(),
@@ -451,8 +391,6 @@ impl Loaded {
                 });
             }
             let budget = self.options.video_max_soft_tokens;
-            // The reference cap of 32 frames, lowered further when that many
-            // frame blocks would not fit the context.
             let max_frames =
                 (self.options.max_length / (budget + 2)).clamp(1, video::DEFAULT_MAX_FRAMES);
             for video in &input.videos {
@@ -482,10 +420,6 @@ impl Loaded {
         Ok(decoded)
     }
 
-    /// One vision pass over `frames` (all with the same `output_length`),
-    /// padded only to the longest real patch count among them: padding is
-    /// masked out of attention and skipped by the pooler, so trimming it
-    /// changes nothing but the work done.
     fn run_vision(
         &self,
         frames: &[&PreprocessedImage],
@@ -507,7 +441,6 @@ impl Loaded {
         let mut positions = Vec::with_capacity(batch * patches * 2);
         let mut padding = Vec::with_capacity(batch * patches);
         for frame in frames {
-            // Real patches come first; rows past them are padding.
             pixels.extend_from_slice(&frame.pixel_values[..patches * row]);
             positions.extend_from_slice(&frame.position_ids[..patches * 2]);
             padding.extend((0..patches).map(|p| if p < frame.real_patches { 0f32 } else { 1f32 }));
@@ -549,9 +482,6 @@ impl Loaded {
             .collect())
     }
 
-    /// One audio pass over `clips`, padded to the longest: padding sits after
-    /// every real frame and each tower frame sees only earlier frames, so the
-    /// real rows are what each clip gives alone. Padding rows are dropped.
     fn run_audio(&self, clips: &[&AudioFeatures]) -> Result<Vec<SoftTokens>> {
         let tower = self
             .audio
@@ -579,9 +509,6 @@ impl Loaded {
             .collect())
     }
 
-    /// Expand the placeholders of one input for its soft tokens, tokenize it
-    /// and gather the soft-token rows in placeholder order. `vision` holds the
-    /// soft tokens of the decoded images and frames, `audio` of the clips.
     fn prepare_text(
         &self,
         input: &MultimodalInput,
@@ -590,8 +517,6 @@ impl Loaded {
         audio: &[SoftTokens],
     ) -> Result<PreparedText> {
         let kinds = &self.tokens.kinds;
-        // With no text the reference joins one placeholder per item with
-        // spaces: images, then videos, then audio.
         let text = match &input.text {
             Some(text) => text.clone(),
             None => [
@@ -605,8 +530,6 @@ impl Loaded {
             .join(" "),
         };
 
-        // The soft tokens of each kind in placeholder order, and one
-        // replacement per item (a video's is a block per frame).
         let images: Vec<&SoftTokens> = media.images.iter().map(|&i| &vision[i]).collect();
         let videos: Vec<&[SoftTokens]> = media
             .videos
@@ -683,15 +606,10 @@ impl Loaded {
         Ok(PreparedText { ids, rows })
     }
 
-    /// One text-tower pass over prepared inputs, right-padded to the longest:
-    /// token embeddings with the placeholder rows overwritten by soft tokens
-    /// (the reference `masked_scatter`), then the pooled embedding per input.
     fn embed_texts(&self, batch: &[PreparedText]) -> Result<Vec<Vec<f32>>> {
         let rows = batch.len();
         let seq = batch.iter().map(|p| p.ids.len()).max().unwrap_or(0);
         let hidden = self.text_hidden;
-        // Padding positions are masked and excluded from pooling, so any id
-        // works there.
         let mut ids = Vec::with_capacity(rows * seq);
         for prepared in batch {
             ids.extend_from_slice(&prepared.ids);
@@ -736,49 +654,33 @@ impl Loaded {
     }
 }
 
-/// One image or video frame waiting for the vision tower.
 struct MediaItem {
     pre: PreprocessedImage,
-    /// Soft-token budget: the `output_length` of its vision pass.
     budget: usize,
 }
 
-/// The media of a chunk of inputs, decoded.
 struct DecodedMedia {
-    /// Images and video frames, for the vision tower.
     items: Vec<MediaItem>,
-    /// Audio clips, for the audio tower.
     clips: Vec<AudioFeatures>,
-    /// Per input, where its media sit in `items` and `clips`.
     layout: Vec<InputMedia>,
 }
 
-/// Where one input's media sit in the decoded lists.
 struct InputMedia {
     images: Vec<usize>,
-    /// `(first item, frames)` per video.
     videos: Vec<(usize, usize)>,
-    /// Indices into the clips.
     audios: Vec<usize>,
 }
 
-/// One item's soft tokens in text space, `[tokens, text_hidden]` row-major.
 struct SoftTokens {
     rows: Vec<f32>,
     tokens: usize,
 }
 
-/// A tokenized input with its soft-token rows in placeholder order, by
-/// [`IMAGE`], [`VIDEO`] and [`AUDIO`].
 struct PreparedText {
     ids: Vec<u32>,
     rows: [Vec<f32>; 3],
 }
 
-/// Split `lengths` into passes of at most `max_items` items and at most
-/// `max_tokens` padded tokens (`items x longest`). Items are taken longest
-/// first so each pass pads little; an item longer than `max_tokens` runs
-/// alone. Returns indices into `lengths`.
 fn plan_batches(lengths: &[usize], max_items: usize, max_tokens: usize) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|&i| std::cmp::Reverse(lengths[i]));
@@ -797,8 +699,6 @@ fn plan_batches(lengths: &[usize], max_items: usize, max_tokens: usize) -> Vec<V
     batches
 }
 
-/// Vision passes over `items`: grouped by soft-token budget (one
-/// `output_length` per pass), then split by [`plan_batches`] on real patches.
 fn plan_vision(
     items: &[MediaItem],
     max_items: usize,
@@ -820,8 +720,6 @@ fn plan_vision(
     passes
 }
 
-/// Expand the placeholders the way the reference processor does: each
-/// `(placeholder, replacements)` kind consumes its replacements in text order.
 fn expand(text: &str, kinds: &[(&str, &[String])]) -> Result<String> {
     let mut out = String::with_capacity(text.len());
     let mut remaining = text;
@@ -869,14 +767,10 @@ fn truncate_and_normalize(vector: &mut Vec<f32>, dim: usize) {
     }
 }
 
-/// Candle tensor operations surface as `candle_core::Error`; the crate's
-/// boundary is [`InlError`].
 fn infer<T>(result: candle_core::Result<T>) -> Result<T> {
     result.map_err(|error| InlError::Inference(format!("candle: {error}")))
 }
 
-/// CPU-side work (decoding, tokenizing) off the async runtime, without the
-/// forward-pass deadline.
 async fn blocking<T, F>(task: F) -> Result<T>
 where
     T: Send + 'static,
@@ -887,14 +781,12 @@ where
         .map_err(|error| InlError::Inference(format!("blocking task failed: {error}")))?
 }
 
-/// An EmbeddingGemma 2 multimodal embedder over text, images and video.
 pub struct MultimodalEmbedder {
     options: MultimodalOptions,
     slot: LoadSlot<Arc<Loaded>>,
     deadline: BatchDeadline,
 }
 
-/// Names the work in deadline errors.
 const WHAT: &str = "multimodal forward pass";
 
 impl MultimodalEmbedder {
@@ -906,25 +798,14 @@ impl MultimodalEmbedder {
         }
     }
 
-    /// The options this embedder was built with.
     pub fn options(&self) -> &MultimodalOptions {
         &self.options
     }
 
-    /// Load the model (once) and return its description.
     pub async fn engine_info(&self) -> Result<EngineInfo> {
         Ok(self.ensure_loaded().await?.info.clone())
     }
 
-    /// Embed inputs, `batch_size` at a time. Their images and video frames
-    /// run through the vision tower in shared passes, their audio clips
-    /// through the audio tower, then the merged sequences through the text
-    /// tower; each pass holds at most `batch_size` items and
-    /// `max_batch_tokens` padded tokens (patches for the vision tower, soft
-    /// tokens for the audio tower). Every pass runs under
-    /// [`MultimodalOptions::timeout_seconds`]; a pass that overruns cannot be
-    /// cancelled, so after one every later call fails fast with
-    /// [`InlError::Timeout`] until the process restarts.
     pub async fn embed_inputs(&self, inputs: Vec<MultimodalInput>) -> Result<Vec<Vec<f32>>> {
         self.deadline.ensure_healthy(WHAT)?;
         let loaded = self.ensure_loaded().await?;
@@ -937,7 +818,6 @@ impl MultimodalEmbedder {
             let chunk: Arc<Vec<MultimodalInput>> =
                 Arc::new(inputs.by_ref().take(max_items).collect());
 
-            // Decoding is CPU work (and ffmpeg), not a forward pass.
             let DecodedMedia {
                 items,
                 clips,
@@ -1104,7 +984,6 @@ mod tests {
     fn expand_rejects_a_placeholder_media_mismatch() {
         let none: &[String] = &[];
         let one = ["A0".to_string()];
-        // A placeholder without its item, and an item without its placeholder.
         let error = expand("x <|audio|>", &[("<|image|>", none), ("<|audio|>", none)]).unwrap_err();
         assert_eq!(error.code(), "invalid_input");
         let error = expand("x", &[("<|image|>", none), ("<|audio|>", &one)]).unwrap_err();
@@ -1122,10 +1001,8 @@ mod tests {
 
     #[test]
     fn batches_respect_the_item_and_padded_token_caps() {
-        // Longest first; 3 x 100 fits 300 tokens, a fourth would not.
         let batches = plan_batches(&[50, 100, 80, 100, 10], 8, 300);
         assert_eq!(batches, vec![vec![1, 3, 2], vec![0, 4]]);
-        // The item cap binds before the token cap.
         let batches = plan_batches(&[1, 1, 1, 1, 1], 2, 1000);
         assert_eq!(batches, vec![vec![0, 1], vec![2, 3], vec![4]]);
     }

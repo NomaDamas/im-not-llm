@@ -1,6 +1,3 @@
-//! Device, dtype and cache-directory selection shared by every engine, plus
-//! the lazily loaded, unloadable model slot.
-
 use crate::error::{InlError, Result};
 use candle_core::{DType, Device};
 use std::future::Future;
@@ -9,11 +6,8 @@ use std::str::FromStr;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 
-/// Which compute device a model should load onto.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DeviceSpec {
-    /// Metal on macOS, else CUDA when this build has it and a GPU is present,
-    /// else the CPU.
     #[default]
     Auto,
     Cpu,
@@ -38,14 +32,11 @@ impl FromStr for DeviceSpec {
 }
 
 impl DeviceSpec {
-    /// `None` is `auto`.
     pub fn parse(value: Option<&str>) -> Result<Self> {
         value.map_or(Ok(Self::Auto), str::parse)
     }
 }
 
-/// A numeric precision a caller can ask for. `None` where an `Option` is taken
-/// means "the engine's default for this device".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DtypeSpec {
     F32,
@@ -69,7 +60,6 @@ impl FromStr for DtypeSpec {
 }
 
 impl DtypeSpec {
-    /// `None` and `auto` are `Ok(None)`: the engine picks.
     pub fn parse(value: Option<&str>) -> Result<Option<Self>> {
         match value {
             None | Some("auto") => Ok(None),
@@ -95,7 +85,6 @@ pub fn dtype_name(dtype: DType) -> &'static str {
     }
 }
 
-/// Open the device `spec` names.
 pub fn resolve_device(spec: DeviceSpec) -> Result<Device> {
     let device = match spec {
         DeviceSpec::Cpu => Device::Cpu,
@@ -107,33 +96,10 @@ pub fn resolve_device(spec: DeviceSpec) -> Result<Device> {
     Ok(device)
 }
 
-/// Environment override for CUDA GEMM accumulation precision. A comma-separated
-/// list of `f32`, `f16`, `bf16` selects which of them may run with reduced
-/// precision (tensor-core) accumulation; `none` selects the exact CUBLAS
-/// compute types. See [`prepare_device`].
 pub const CUDA_REDUCED_PRECISION_ENV: &str = "INL_CUDA_REDUCED_PRECISION";
 
-/// What [`CUDA_REDUCED_PRECISION_ENV`] means when it is not set.
-///
-/// `bf16` and `f16` are half-precision weights, whose GEMMs are already lossy:
-/// candle defaults them to `CUBLAS_COMPUTE_32F`, which on a Blackwell part
-/// costs the tensor cores the dtype exists for. `f32` is left exact: TF32
-/// rounds the operands to 10 mantissa bits, which is a real numeric change to
-/// the default path and has to clear the live goldens before it can be on.
 pub const CUDA_REDUCED_PRECISION_DEFAULT: &str = "bf16,f16";
 
-/// One-time tuning of a freshly opened device.
-///
-/// CUDA tensors track their uses with cuda events unless the context opts out,
-/// which costs two event creations on every allocation (and the matching
-/// destroys) for a guarantee nothing here needs: every engine in this
-/// workspace launches its work on the device's single stream, so there is no
-/// cross-stream use for an event to order. Turning the tracking off removes
-/// that per-allocation driver traffic.
-///
-/// It then selects the GEMM accumulation precision from
-/// [`CUDA_REDUCED_PRECISION_ENV`] (default [`CUDA_REDUCED_PRECISION_DEFAULT`]).
-/// CPU and Metal are untouched.
 pub fn prepare_device(device: &Device) {
     #[cfg(feature = "cuda")]
     if let Ok(cuda) = device.as_cuda_device() {
@@ -155,9 +121,6 @@ pub fn prepare_device(device: &Device) {
     let _ = device;
 }
 
-/// Free and total bytes of device memory, when the device exposes them. CUDA
-/// reports them; CPU and Metal are unified-memory devices whose budget the OS
-/// manages, so they answer `None`.
 pub fn device_memory_bytes(device: &Device) -> Option<(usize, usize)> {
     #[cfg(feature = "cuda")]
     if device.is_cuda() {
@@ -169,8 +132,6 @@ pub fn device_memory_bytes(device: &Device) -> Option<(usize, usize)> {
     None
 }
 
-/// `(major, minor)` compute capability of a CUDA device; `None` for any other
-/// device or a build without `cuda`.
 pub fn cuda_compute_capability(device: &Device) -> Option<(i32, i32)> {
     #[cfg(feature = "cuda")]
     if let Ok(cuda) = device.as_cuda_device() {
@@ -187,7 +148,6 @@ pub fn cuda_runs_bf16(capability: (i32, i32)) -> bool {
     capability.0 >= 8
 }
 
-/// True on a CUDA device whose bf16 kernels exist and are fast.
 pub fn cuda_prefers_bf16(device: &Device) -> bool {
     cuda_compute_capability(device).is_some_and(cuda_runs_bf16)
 }
@@ -232,8 +192,6 @@ fn cuda_device() -> Result<Device> {
     }
 }
 
-/// `cpu`, `metal` or `cuda:N`. Metal's `gpu_id` is an IORegistry id, not an
-/// ordinal; candle always opens device 0, so its label carries no index.
 pub fn device_label(device: &Device) -> String {
     match device.location() {
         candle_core::DeviceLocation::Cpu => "cpu".to_string(),
@@ -242,7 +200,6 @@ pub fn device_label(device: &Device) -> String {
     }
 }
 
-/// `cpu`, `metal` or `cuda`, from a [`device_label`] such as `cuda:0`.
 pub fn device_kind(label: &str) -> &'static str {
     match label.split(':').next() {
         Some("metal") => "metal",
@@ -251,14 +208,8 @@ pub fn device_kind(label: &str) -> &'static str {
     }
 }
 
-/// Per-pass deadline on CPU when none is set explicitly. A CPU pass is slow but
-/// does not hang: a pass of long inputs needs minutes on a mid-range desktop
-/// CPU, which a 60 s default meant for a stuck GPU kernel would abort.
 pub const CPU_BATCH_TIMEOUT: Duration = Duration::from_secs(900);
 
-/// The deadline a loaded model runs under. An explicit deadline always wins;
-/// otherwise CPU gets at least [`CPU_BATCH_TIMEOUT`] and GPUs keep the
-/// configured value.
 pub fn effective_batch_timeout(configured: Duration, explicit: bool, on_cpu: bool) -> Duration {
     if on_cpu && !explicit {
         configured.max(CPU_BATCH_TIMEOUT)
@@ -267,11 +218,8 @@ pub fn effective_batch_timeout(configured: Duration, explicit: bool, on_cpu: boo
     }
 }
 
-/// Environment override for the model cache directory.
 pub const CACHE_DIR_ENV: &str = "INL_CACHE_DIR";
 
-/// Root of im-not-llm's per-user files: `~/.cache/im-not-llm`
-/// (`%LOCALAPPDATA%\im-not-llm` on Windows).
 pub fn cache_root() -> PathBuf {
     #[cfg(windows)]
     {
@@ -285,9 +233,6 @@ pub fn cache_root() -> PathBuf {
     }
 }
 
-/// Directory model files are cached in: `configured`, else `INL_CACHE_DIR`,
-/// else `<cache_root>/models`. Created when missing. `HF_HOME`, when set,
-/// still takes precedence inside the hub client (see [`crate::hub`]).
 pub fn model_cache_dir(configured: Option<&Path>) -> PathBuf {
     let dir = configured
         .map(Path::to_path_buf)
@@ -297,9 +242,6 @@ pub fn model_cache_dir(configured: Option<&Path>) -> PathBuf {
     dir
 }
 
-/// A lazily loaded value that can be dropped again and reloaded on demand.
-///
-/// Concurrent callers share one load; a failed load is not cached.
 pub struct LoadSlot<T> {
     value: AsyncMutex<Option<T>>,
 }
@@ -331,14 +273,10 @@ impl<T: Clone> LoadSlot<T> {
         Ok(value)
     }
 
-    /// Drop the held value; true when one was resident. Waits for an
-    /// in-progress load first, so the load's value is dropped too.
     pub async fn unload(&self) -> bool {
         self.value.lock().await.take().is_some()
     }
 
-    /// True when a value is resident. A load or unload in progress reports
-    /// false.
     pub fn is_loaded(&self) -> bool {
         self.value
             .try_lock()
@@ -355,11 +293,11 @@ mod tests {
 
     #[test]
     fn bf16_kernels_run_on_ampere_and_newer_only() {
-        assert!(!cuda_runs_bf16((6, 1))); // Pascal: bf16 kernels missing (docs/DEVICES.md)
-        assert!(!cuda_runs_bf16((7, 5))); // Turing: no bf16 tensor cores
+        assert!(!cuda_runs_bf16((6, 1)));
+        assert!(!cuda_runs_bf16((7, 5)));
         assert!(cuda_runs_bf16((8, 0)));
         assert!(cuda_runs_bf16((8, 9)));
-        assert!(cuda_runs_bf16((12, 0))); // Blackwell
+        assert!(cuda_runs_bf16((12, 0)));
     }
 
     #[test]

@@ -1,6 +1,3 @@
-//! Stage 1 golden: pure-Rust decode + resize + patchify matches the reference
-//! `pixel_values` rows.
-
 mod common;
 
 use common::*;
@@ -20,7 +17,6 @@ fn resized_patches_match_the_reference() {
             image.real_patches * 256
         );
 
-        // Spot-check position ids: the stored head and tail of the real rows.
         let mut positions: Vec<Vec<i64>> = Vec::new();
         for patch in 0..pre.real_patches {
             positions.push(vec![
@@ -42,7 +38,6 @@ fn resized_patches_match_the_reference() {
             image.name
         );
 
-        // Compare every stored row of the patch tensor.
         let expected = image.pixel_values.to_rows();
         let mut worst = 0.0f32;
         for (i, &row) in image.pixel_values.rows.iter().enumerate() {

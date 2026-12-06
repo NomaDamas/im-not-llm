@@ -1,8 +1,3 @@
-//! The tiny random late-interaction checkpoint against the Hugging Face
-//! reference (`scripts/gen_tiny_late_fixture.py`): Qwen3.5 tower with
-//! gated-delta-net and bidirectional full-attention layers, `1_Dense`, the
-//! document punctuation skiplist and L2 normalization.
-
 use inl_late::{LateEncoder, LateOptions, MultiVector, Task};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -21,8 +16,6 @@ struct Case {
     alone: Vec<MultiVector>,
 }
 
-/// Largest absolute difference between two fp32 runs of the same function;
-/// the batched reference itself differs from the unbatched one by about 1e-6.
 const TOLERANCE: f32 = 1e-4;
 
 fn fixture() -> PathBuf {
@@ -70,14 +63,12 @@ fn max_diff(ours: &[MultiVector], theirs: &[MultiVector], label: &str) -> f32 {
 async fn tiny_checkpoint_matches_the_reference_batched_and_alone() {
     let golden = golden();
     for case in &golden.cases {
-        // Batched: every input in one right-padded forward pass.
         let batched = encoder(64)
             .encode(golden.texts.clone(), task(&case.task))
             .await
             .unwrap();
         let diff = max_diff(&batched, &case.batched, &format!("{} batched", case.task));
         assert!(diff < TOLERANCE, "{} batched differs by {diff}", case.task);
-        // One input per pass: padding must not leak into any row.
         let alone = encoder(1)
             .encode(golden.texts.clone(), task(&case.task))
             .await

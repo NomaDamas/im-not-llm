@@ -1,52 +1,21 @@
-//! Image decoding and preprocessing for EmbeddingGemma 2's vision tower.
-//!
-//! Matches `Gemma4ImageProcessor` (transformers, Apache-2.0) exactly:
-//!
-//! * decode PNG/JPEG/WebP to RGB8;
-//! * aspect-ratio-preserving resize, the largest size that (a) patchifies to at
-//!   most `max_patches = max_soft_tokens * 3^2` patches and (b) has both sides
-//!   divisible by `3 * 16`, resampled with torchvision's antialiased bicubic;
-//! * rescale by `1/255` (no normalize);
-//! * patchify to `(num_patches, 3 * 16 * 16)` in patch-major order;
-//! * positions `(x, y)` and padding to `max_patches` with `(-1, -1)`.
-//!
-//! On a CPU where torchvision keeps the uint8 dtype (x86 AVX2, aarch64), the
-//! resize runs PyTorch's integer kernel: the Keys cubic (`a = -0.5`) taps,
-//! computed in float64, normalized, converted to int16 at a fixed
-//! `COEF_PRECISION`, then each separable pass accumulates in int32 and rounds
-//! by an arithmetic shift, clamping to `[0, 255]` per pass. This replays that
-//! kernel bit-for-bit rather than the float32 path (which differs by up to 16).
-
 use crate::media::RgbImage;
 use inl_core::{InlError, Result};
 
-/// Spatial side of one patch, in pixels.
 pub const PATCH_SIZE: usize = 16;
-/// Side of the square pooling window (patches per soft token side).
 pub const POOLING_KERNEL: usize = 3;
-/// The soft-token budgets `EmbeddingGemma 2` accepts, from the model card.
 pub const SUPPORTED_SOFT_TOKENS: [usize; 5] = [70, 140, 280, 560, 1120];
 
-/// One image, decoded, resized, patchified and padded to the token budget.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreprocessedImage {
-    /// Rows in `pixel_values` (the padded patch count).
     pub max_patches: usize,
-    /// Patches holding real image content.
     pub real_patches: usize,
-    /// Soft tokens this image produces after `3 x 3` pooling.
     pub num_soft_tokens: usize,
-    /// Height of the resized image, in pixels.
     pub resized_height: usize,
-    /// Width of the resized image, in pixels.
     pub resized_width: usize,
-    /// `[max_patches, 3 * PATCH_SIZE * PATCH_SIZE]`, patch-major, padded rows 0.
     pub pixel_values: Vec<f32>,
-    /// `[max_patches, 2]` `(x, y)`; padded rows are `(-1, -1)`.
     pub position_ids: Vec<i64>,
 }
 
-/// Decode encoded image bytes (PNG / JPEG / WebP) to tightly packed RGB8.
 pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
     let image = image::load_from_memory(bytes).map_err(|error| {
         InlError::InvalidInput(format!("could not decode image bytes: {error}"))
@@ -56,13 +25,11 @@ pub fn decode(bytes: &[u8]) -> Result<RgbImage> {
     RgbImage::new(width, height, rgb.into_raw())
 }
 
-/// Decode `bytes` and produce the padded patch tensor for `max_soft_tokens`.
 pub fn preprocess(bytes: &[u8], max_soft_tokens: usize) -> Result<PreprocessedImage> {
     let image = decode(bytes)?;
     preprocess_rgb(&image, max_soft_tokens)
 }
 
-/// Patchify an already-decoded image for `max_soft_tokens`.
 pub fn preprocess_rgb(image: &RgbImage, max_soft_tokens: usize) -> Result<PreprocessedImage> {
     if !SUPPORTED_SOFT_TOKENS.contains(&max_soft_tokens) {
         return Err(InlError::Config(format!(
@@ -124,9 +91,6 @@ pub fn preprocess_rgb(image: &RgbImage, max_soft_tokens: usize) -> Result<Prepro
     })
 }
 
-/// The largest `(height, width)` that patchifies to at most `max_patches`
-/// patches and has both sides divisible by `pooling_kernel_size * patch_size`,
-/// with the source aspect ratio. From `get_aspect_ratio_preserving_size`.
 fn aspect_ratio_preserving_size(
     height: usize,
     width: usize,
@@ -173,15 +137,11 @@ fn aspect_ratio_preserving_size(
     Ok((target_height, target_width))
 }
 
-/// Integer filter taps for one axis, PyTorch's `_compute_index_ranges_int16_weights`.
 struct Int16Weights {
     precision: u32,
-    /// `taps[i]` is `(input_index, weight)` for output index `i`.
     taps: Vec<Vec<(usize, i16)>>,
 }
 
-/// Replay the antialiased-bicubic uint8 kernel on an RGB image: separable
-/// horizontal then vertical passes, each in int32 and clamped to uint8.
 fn resize_rgb(image: &RgbImage, target_width: usize, target_height: usize) -> Vec<u8> {
     let src_w = image.width as usize;
     let src_h = image.height as usize;
@@ -207,7 +167,6 @@ fn resize_rgb(image: &RgbImage, target_width: usize, target_height: usize) -> Ve
         }
     }
 
-    // Interleave back to RGB.
     let out_size = width_cur * target_height;
     let mut rgb = vec![0u8; out_size * 3];
     for (channel, plane) in planes.iter().enumerate() {
@@ -218,8 +177,6 @@ fn resize_rgb(image: &RgbImage, target_width: usize, target_height: usize) -> Ve
     rgb
 }
 
-/// Compute per-output-index integer taps exactly as
-/// `_compute_index_ranges_weights<double, ...>` + the int16 rescale.
 fn int16_weights(input_size: usize, output_size: usize) -> Int16Weights {
     let scale = input_size as f64 / output_size as f64;
     let support = if scale >= 1.0 { 2.0 * scale } else { 2.0 };
@@ -250,7 +207,6 @@ fn int16_weights(input_size: usize, output_size: usize) -> Int16Weights {
         rows.push((xmin as usize, weights));
     }
 
-    // Weights precision: the smallest p with round(wt_max * 2^(p+1)) >= 2^15.
     let mut precision = 0u32;
     while precision < 22 {
         let next = (0.5 + wt_max * (1u64 << (precision + 1)) as f64) as i64;
@@ -283,7 +239,6 @@ fn int16_weights(input_size: usize, output_size: usize) -> Int16Weights {
     Int16Weights { precision, taps }
 }
 
-/// One separable pass. `palette` is the bool for horizontal (W) vs vertical (H).
 fn apply_axis(
     plane: &[u8],
     src_h: usize,
@@ -323,8 +278,6 @@ fn apply_axis(
     }
 }
 
-/// The Keys cubic with `a = -0.5` (PIL-compatible), PyTorch's
-/// `HelperInterpCubic::aa_filter<double, true>`.
 fn cubic_aa_filter(x: f64) -> f64 {
     const A: f64 = -0.5;
     let x = x.abs();
@@ -343,7 +296,6 @@ mod tests {
 
     #[test]
     fn aspect_ratio_matches_reference_for_the_fixtures() {
-        // 320x240 -> 57x42 patches (912x672 px), 97x211 -> 33x72 (528x1152 px).
         assert_eq!(
             aspect_ratio_preserving_size(240, 320, 16, 280 * 9, 3).unwrap(),
             (672, 912)

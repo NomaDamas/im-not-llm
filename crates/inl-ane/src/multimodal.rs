@@ -1,16 +1,3 @@
-//! EmbeddingGemma 2 text and image embeddings on the Apple Neural Engine.
-//!
-//! The package's vision functions turn a preprocessed image into soft tokens
-//! of the text tower's width; the host puts them in the text sequence where
-//! the `<|image|>` placeholders are and the packed text functions pool the
-//! sequence into one 768-d vector, in the same space as the text-only
-//! embeddings and as the Metal engine's.
-//!
-//! Like the text functions, each vision function is loaded by the first image
-//! that needs it and checked against the package's reference tokens before it
-//! serves anything. A caller that serves text only never fetches, hashes or
-//! compiles the vision half.
-
 use crate::audio::{self as audio_host, AudioFeed, AudioFunction, AudioInput, AudioManifest};
 use crate::audio_package::{self, AudioPackage, SELFTEST_BLOB, SELFTEST_FILE};
 use crate::coreml::{self, Function};
@@ -35,53 +22,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokenizers::Tokenizer;
 
-/// Context length when the options name none (the Metal engine's default).
 pub const DEFAULT_MULTIMODAL_MAX_LENGTH: usize = 8192;
-/// Soft tokens an image gets when the options name no budget.
 pub const DEFAULT_MAX_SOFT_TOKENS: usize = 280;
-/// Soft tokens a video frame gets when the options name no budget (the
-/// reference processor's `video_processor` setting).
 pub const DEFAULT_MAX_VIDEO_SOFT_TOKENS: usize = 140;
-/// The image budgets the package has functions for.
 pub const SUPPORTED_SOFT_TOKENS: [usize; 3] = [70, 140, 280];
-/// The Matryoshka widths of the 768-d vector.
 const MATRYOSHKA_DIMS: [usize; 4] = [128, 256, 512, 768];
-/// Width of the full embedding.
 const FULL_DIM: usize = 768;
-/// The model a default [`AneMultimodalOptions`] serves.
 const DEFAULT_MODEL: &str = "google/embeddinggemma-2";
 
-/// Settings of an [`AneMultimodalEmbedder`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AneMultimodalOptions {
-    /// A known model id (`google/embeddinggemma-2`), its package repo, or a
-    /// local package directory with a vision section.
     pub id: String,
-    /// Model cache directory; `None` uses the shared cache.
     pub cache_dir: Option<PathBuf>,
-    /// Context length in tokens, image soft tokens included; an input over it
-    /// is refused.
     pub max_length: usize,
-    /// Soft tokens per image: 70, 140 or 280. More is more detail and slower.
     pub max_soft_tokens: usize,
-    /// Soft tokens per video frame: 70, 140 or 280 (the reference uses 140).
     pub max_video_soft_tokens: usize,
-    /// Frames sampled per second of video (the reference uses 1).
     pub video_fps: f64,
-    /// The towers to serve: `text`, `image` and `video` (a video is its frames
-    /// through the image tower, so it costs no extra weights), and `audio` when
-    /// the model has an audio package (the one pinned for it, or `audio_package`).
-    /// The default is every tower there is.
     pub modalities: Option<Vec<Modality>>,
-    /// The directory of an audio package (`scripts/ane/build_embeddinggemma2_audio.py`):
-    /// the audio tower is a package of its own, not part of the text and image one.
-    /// `None` uses the package pinned for the model, fetched from the Hub when the first
-    /// clip comes (a model with none serves no audio).
     pub audio_package: Option<String>,
-    /// Output width: 768, or a Matryoshka prefix of 512, 256 or 128 that is
-    /// re-normalized.
     pub output_dim: usize,
-    /// Deadline of one Neural Engine call, in seconds.
     pub timeout_seconds: u64,
 }
 
@@ -103,19 +62,16 @@ impl Default for AneMultimodalOptions {
 }
 
 impl AneMultimodalOptions {
-    /// Whether there is an audio package to serve: the one named, or the one pinned for the model.
     fn has_audio_source(&self) -> bool {
         self.audio_package.is_some() || audio_package::known(&self.id).is_some()
     }
 
-    /// The audio package to open when the first clip comes: the one named, else the model's pinned one.
     fn audio_source(&self) -> Option<String> {
         self.audio_package
             .clone()
             .or_else(|| audio_package::known(&self.id).map(|pin| pin.model.to_string()))
     }
 
-    /// The towers this engine serves, after checking the options.
     fn validate(&self) -> Result<Vec<Modality>> {
         if !SUPPORTED_SOFT_TOKENS.contains(&self.max_soft_tokens) {
             return Err(InlError::Config(format!(
@@ -171,19 +127,14 @@ impl AneMultimodalOptions {
     }
 }
 
-/// Images and video frames both go through the vision functions; text alone
-/// never needs the image half of the package.
 fn needs_vision(modalities: &[Modality]) -> bool {
     modalities.contains(&Modality::Image) || modalities.contains(&Modality::Video)
 }
 
-/// Audio runs from a package of its own, and only when it is served.
 fn needs_audio(modalities: &[Modality]) -> bool {
     modalities.contains(&Modality::Audio)
 }
 
-/// An EmbeddingGemma 2 embedder over text, images, video and audio on the
-/// Neural Engine (a [`MultimodalEngine`]).
 pub struct AneMultimodalEmbedder {
     ane: Ane,
     modalities: Vec<Modality>,
@@ -194,7 +145,6 @@ pub struct AneMultimodalEmbedder {
 }
 
 impl AneMultimodalEmbedder {
-    /// Nothing is read or loaded until the first call.
     pub fn new(options: AneMultimodalOptions) -> Result<Self> {
         let modalities = options.validate()?;
         let with_vision = needs_vision(&modalities);
@@ -238,7 +188,6 @@ impl AneMultimodalEmbedder {
         })
     }
 
-    /// Refuse what this engine cannot serve before anything loads.
     fn check(&self, input: &MultimodalInput) -> Result<()> {
         if !input.videos.is_empty() && !self.modalities.contains(&Modality::Video) {
             return Err(InlError::InvalidInput(
@@ -280,10 +229,6 @@ impl AneMultimodalEmbedder {
         let budget = self.max_soft_tokens;
         let video_budget = self.max_video_soft_tokens;
 
-        // Media: decode, resize and patchify off the device (a video is
-        // sampled into frames first), then one vision call each. The gate is
-        // taken per call, as for text, so a request of many frames does not
-        // starve a short query behind it.
         let images: Vec<Vec<u8>> = inputs
             .iter()
             .flat_map(|input| input.images.iter().map(|image| image.bytes.clone()))
@@ -324,8 +269,6 @@ impl AneMultimodalEmbedder {
             soft_audios.push(self.encode_audio(&loaded, bucket, feed).await?);
         }
 
-        // Text: expand each input's placeholders, tokenize, and lay the token
-        // and soft-token rows out as the text function's `inputs_embeds`.
         let (mut next_image, mut next_video, mut next_audio) = (0, 0, 0);
         let mut prepared = Vec::with_capacity(inputs.len());
         for input in &inputs {
@@ -374,7 +317,6 @@ impl AneMultimodalEmbedder {
                 .await?,
         );
 
-        // Pool: pack the sequences into the text functions, as for text.
         let hidden = loaded.table.hidden();
         let lengths: Vec<usize> = rows.iter().map(|row| row.len() / hidden).collect();
         let calls = layout::plan(loaded.family, &loaded.lengths, &lengths);
@@ -405,8 +347,6 @@ impl AneMultimodalEmbedder {
 }
 
 impl AneMultimodalEmbedder {
-    /// One vision call under the gate: the soft tokens of `feed` and how many
-    /// rows of the result are real.
     async fn encode(
         &self,
         loaded: &Arc<Loaded>,
@@ -427,8 +367,6 @@ impl AneMultimodalEmbedder {
 }
 
 impl AneMultimodalEmbedder {
-    /// One audio call under the gate: the soft tokens of `feed` from function
-    /// `bucket` and how many rows of the result are real.
     async fn encode_audio(
         &self,
         loaded: &Arc<Loaded>,
@@ -448,15 +386,8 @@ impl AneMultimodalEmbedder {
     }
 }
 
-/// Time a function's first call may take beyond the usual deadline: the Neural
-/// Engine compiles each function for this Mac the first time it loads (minutes
-/// for the long text functions), which is not a hang. A call that exceeds its
-/// deadline cannot be cancelled and wedges every ANE call in the process, so a
-/// compile must not be mistaken for one.
 const FIRST_LOAD_ALLOWANCE: std::time::Duration = std::time::Duration::from_secs(900);
 
-/// The deadline of one call: `base`, plus the compile allowance when the
-/// function it runs is not loaded yet.
 fn call_budget(base: std::time::Duration, first_load: bool) -> std::time::Duration {
     if first_load {
         base + FIRST_LOAD_ALLOWANCE
@@ -465,10 +396,8 @@ fn call_budget(base: std::time::Duration, first_load: bool) -> std::time::Durati
     }
 }
 
-/// Values of one soft-token row.
 const POSITION_ROW: usize = 512;
 
-/// The first `dim` values, unit length again (the full vector already is).
 fn truncate_and_normalize(vector: &mut Vec<f32>, dim: usize) {
     if dim >= vector.len() {
         return;
@@ -499,31 +428,21 @@ impl MultimodalEngine for AneMultimodalEmbedder {
     }
 }
 
-/// The image half of a loaded package: its compiled model, position table and
-/// the vision functions loaded so far.
 pub(crate) struct VisionRuntime {
     mlmodelc: PathBuf,
     manifest: VisionManifest,
-    /// Function specs by budget.
     specs: BTreeMap<usize, FunctionSpec>,
     table: PositionTable,
-    /// Vision functions loaded so far, by budget; each is created by the
-    /// first image that needs it and kept only once its self-test passed.
     functions: Mutex<BTreeMap<usize, Function>>,
 }
 
-/// The audio half of a loaded engine: the compiled audio package and the audio
-/// functions loaded so far.
 pub(crate) struct AudioRuntime {
     mlmodelc: PathBuf,
     package: AudioPackage,
     selftest: AudioSelfTest,
-    /// Audio functions loaded so far, by soft-token count; each is created by
-    /// the first clip that needs it and kept only once its self-test passed.
     functions: Mutex<BTreeMap<usize, Function>>,
 }
 
-/// `selftest.json` of an audio package and the blob it points into.
 struct AudioSelfTest {
     spec: AudioSelfTestSpec,
     blob: Vec<u8>,
@@ -546,10 +465,8 @@ struct AudioSelfTestCase {
     expected: BlobRef,
 }
 
-/// The inputs an audio function takes, by name.
 const AUDIO_INPUTS: [&str; 4] = ["features", "keep1", "band", "bias"];
 
-/// Whether the tokenizer maps the audio placeholders to the ids the audio tower is built for.
 pub(crate) fn check_audio_tokens(tokenizer: &Tokenizer) -> Result<()> {
     for (token, id) in [
         (vision::AUDIO_PLACEHOLDER, vision::AUDIO_PLACEHOLDER_ID),
@@ -568,14 +485,10 @@ pub(crate) fn check_audio_tokens(tokenizer: &Tokenizer) -> Result<()> {
     Ok(())
 }
 
-/// The audio half of a loaded engine. The package is large (about 590 MB) and most engines never see
-/// a clip, so it is fetched, checked and compiled by the first clip, outside the Neural Engine's
-/// deadline, and then kept.
 pub(crate) struct AudioSlot {
     source: Option<String>,
     cache: PathBuf,
     runtime: std::sync::OnceLock<AudioRuntime>,
-    /// One clip opens the package; the others wait for it.
     opening: std::sync::Mutex<()>,
 }
 
@@ -589,12 +502,10 @@ impl AudioSlot {
         }
     }
 
-    /// The runtime, if a clip has opened it.
     pub(crate) fn opened(&self) -> Option<&AudioRuntime> {
         self.runtime.get()
     }
 
-    /// The runtime, opening the package on the first call. A failure is not kept.
     pub(crate) fn get(&self) -> Result<&AudioRuntime> {
         if let Some(runtime) = self.runtime.get() {
             return Ok(runtime);
@@ -618,8 +529,6 @@ impl AudioSlot {
 }
 
 impl AudioRuntime {
-    /// Resolve and compile the audio package `source` names (a directory, or a model with a
-    /// pinned package), and read its self-test. Loads no function.
     pub(crate) fn open(source: &str, cache: &Path) -> Result<Self> {
         let package = audio_package::resolve(source, cache.to_path_buf())?;
         let spec = package.mlpackage()?;
@@ -654,8 +563,6 @@ impl AudioRuntime {
     }
 }
 
-/// The compiled model of an audio package, compiling it on first use: one
-/// directory per manifest, hashed once (a stamp says so) and compiled once.
 fn compiled_audio(package: &AudioPackage, cache: &Path) -> Result<PathBuf> {
     let dir = cache.join("ane").join(format!(
         "{}-{}",
@@ -695,17 +602,13 @@ fn compiled_audio(package: &AudioPackage, cache: &Path) -> Result<PathBuf> {
     Ok(mlmodelc)
 }
 
-/// The vision inputs of a request's media: one per image, and per video one per
-/// sampled frame.
 #[derive(Default)]
 pub(crate) struct PreparedMedia {
     images: Vec<VisionFeed>,
     videos: Vec<Vec<VisionFeed>>,
-    /// Each clip's inputs and the soft-token count of the audio function it runs in.
     audios: Vec<(AudioFeed, usize)>,
 }
 
-/// The inputs a vision function takes, by name.
 const VISION_INPUTS: [&str; 5] = [
     "patches",
     "positions",
@@ -715,8 +618,6 @@ const VISION_INPUTS: [&str; 5] = [
 ];
 
 impl VisionRuntime {
-    /// Validate the vision section against the package and the tokenizer, open
-    /// the position table and compile the vision model. Loads no function.
     pub(crate) fn load(package: &Package, cache: &Path, tokenizer: &Tokenizer) -> Result<Self> {
         for (token, id) in [
             (IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER_ID),
@@ -768,7 +669,6 @@ impl VisionRuntime {
 }
 
 impl Loaded {
-    /// Whether vision function `budget` is already loaded.
     pub(crate) fn vision_function_loaded(&self, budget: usize) -> bool {
         self.vision
             .as_ref()
@@ -783,10 +683,6 @@ impl Loaded {
         })
     }
 
-    /// Decode, resize and patchify every image for `budget` and every frame of
-    /// every video (sampled at `fps`, at most the reference cap, fewer when the
-    /// frames would not fit the context) for `video_budget`, and build their
-    /// vision inputs. Needs no device.
     pub(crate) fn prepare_media(
         &self,
         images: &[Vec<u8>],
@@ -850,11 +746,6 @@ impl Loaded {
         Ok(prepared)
     }
 
-    /// The `inputs_embeds` rows of one input: `text` with its placeholders
-    /// expanded for images of `counts` soft tokens, tokenized, with the token
-    /// rows and the images' `soft` rows (back to back, `[sum(counts), 512]`)
-    /// in place. An input over the context is refused, not truncated: a cut
-    /// would drop soft tokens the placeholders count on.
     pub(crate) fn input_rows(
         &self,
         text: &str,
@@ -882,8 +773,6 @@ impl Loaded {
         vision::assemble_rows(&self.table, ids, rows)
     }
 
-    /// The soft tokens of one image: its first `feed.tokens` rows of the
-    /// function's output, `[tokens, 512]`.
     pub(crate) fn run_image(&self, budget: usize, feed: &VisionFeed) -> Result<Vec<f16>> {
         self.ensure_vision_function(budget)?;
         let mut rows = self.run_vision_loaded(budget, feed)?;
@@ -891,8 +780,6 @@ impl Loaded {
         Ok(rows)
     }
 
-    /// Run function `budget`, which is already in the map: the whole `[B, 512]`
-    /// output.
     fn run_vision_loaded(&self, budget: usize, feed: &VisionFeed) -> Result<Vec<f16>> {
         let vision = self.vision()?;
         let mut functions = vision.functions.lock();
@@ -921,9 +808,6 @@ impl Loaded {
         Ok(out)
     }
 
-    /// Load vision function `budget` if no image has used it yet, then check it
-    /// against the package's reference tokens before it serves anything. A
-    /// function that fails its check is not kept.
     fn ensure_vision_function(&self, budget: usize) -> Result<()> {
         let vision = self.vision()?;
         if vision.functions.lock().contains_key(&budget) {
@@ -944,9 +828,6 @@ impl Loaded {
         Ok(())
     }
 
-    /// The package's procedural image through function `budget`: the first
-    /// `valid_tokens` rows, projected through the package's `[512, 8]` digest,
-    /// must match the Hugging Face fp32 reference.
     fn self_test_vision(&self, budget: usize) -> Result<()> {
         let vision = self.vision()?;
         let data = &self.source.selftest;
@@ -1043,15 +924,12 @@ impl Loaded {
         self.audio.get()
     }
 
-    /// Whether audio function `bucket` is already loaded.
     pub(crate) fn audio_function_loaded(&self, bucket: usize) -> bool {
         self.audio
             .opened()
             .is_some_and(|audio| audio.functions.lock().contains_key(&bucket))
     }
 
-    /// The soft tokens of one clip: its first `feed.tokens` rows of audio function
-    /// `bucket`'s output, `[tokens, 512]`.
     pub(crate) fn run_audio(&self, bucket: usize, feed: &AudioFeed) -> Result<Vec<f16>> {
         self.ensure_audio_function(bucket)?;
         let mut rows = self.run_audio_loaded(bucket, feed)?;
@@ -1059,8 +937,6 @@ impl Loaded {
         Ok(rows)
     }
 
-    /// Run audio function `bucket`, which is already in the map: the whole
-    /// `[S, 512]` output.
     fn run_audio_loaded(&self, bucket: usize, feed: &AudioFeed) -> Result<Vec<f16>> {
         let audio = self.audio()?;
         let mut functions = audio.functions.lock();
@@ -1087,9 +963,6 @@ impl Loaded {
         Ok(out)
     }
 
-    /// Load audio function `bucket` if no clip has used it yet, then check it against
-    /// the package's reference tokens before it serves anything. A function that
-    /// fails its check is not kept.
     fn ensure_audio_function(&self, bucket: usize) -> Result<()> {
         let audio = self.audio()?;
         if audio.functions.lock().contains_key(&bucket) {
@@ -1106,7 +979,6 @@ impl Loaded {
             })?;
         let started = std::time::Instant::now();
         let mut function = Function::load(&audio.mlmodelc, &name, spec)?;
-        // The band is a constant of the function: write it once, not per clip.
         function
             .input("band")
             .copy_from_slice(&audio_host::band(bucket));
@@ -1119,9 +991,6 @@ impl Loaded {
         Ok(())
     }
 
-    /// The package's reference clips through function `bucket`: the first `valid_tokens`
-    /// rows, projected through the package's `[512, 8]` digest, must match the Hugging
-    /// Face fp32 reference.
     fn self_test_audio(&self, bucket: usize) -> Result<()> {
         let audio = self.audio()?;
         let data = &audio.selftest;
@@ -1195,8 +1064,6 @@ mod tests {
     #[test]
     fn the_default_serves_text_and_images_at_the_full_width() {
         let modalities = options().validate().unwrap();
-        // A video is its frames through the image tower: it costs no extra weights.
-        // ... and so does audio: EmbeddingGemma 2 has a pinned audio package.
         assert_eq!(
             modalities,
             [
@@ -1257,7 +1124,6 @@ mod tests {
 
     #[test]
     fn audio_without_an_audio_package_is_refused_with_how_to_get_one() {
-        // A package of some other model: nothing is pinned for it.
         let error = AneMultimodalOptions {
             id: "/some/other/package".into(),
             modalities: Some(vec![Modality::Text, Modality::Audio]),
@@ -1285,18 +1151,15 @@ mod tests {
 
     #[test]
     fn the_audio_package_opens_on_the_first_clip_not_at_load() {
-        // No source: audio is not enabled, and the error says what to do.
         let none = AudioSlot::new(None, PathBuf::from("/unused"));
         let error = none.get().err().unwrap();
         assert!(matches!(error, InlError::InvalidInput(_)), "{error}");
         assert!(error.to_string().contains("audio"), "{error}");
-        // A source that is not there is only found out when audio is asked for ...
         let missing = AudioSlot::new(
             Some("/no/such/audio/package".into()),
             PathBuf::from("/unused"),
         );
         assert!(missing.opened().is_none());
-        // ... and the failure is not kept: the next clip tries again.
         assert!(missing.get().is_err());
         assert!(missing.get().is_err());
         assert!(missing.opened().is_none());
@@ -1318,7 +1181,6 @@ mod tests {
                 Modality::Audio
             ]
         );
-        // Naming the towers still works, audio alone beside text included.
         let text_and_audio = AneMultimodalOptions {
             modalities: Some(vec![Modality::Text, Modality::Audio]),
             ..with_package
@@ -1411,8 +1273,6 @@ mod tests {
 
     #[test]
     fn a_function_not_loaded_yet_gets_time_to_compile_for_the_neural_engine() {
-        // Compiling a function for the Neural Engine takes minutes and is not a
-        // hang: the first call of a function may take far longer than a warm one.
         let base = std::time::Duration::from_secs(120);
         assert_eq!(call_budget(base, false), base);
         assert!(call_budget(base, true) >= base + std::time::Duration::from_secs(300));
@@ -1440,9 +1300,7 @@ mod tests {
             videos: vec![media.clone()],
             ..Default::default()
         };
-        // Video is served by default (its frames go through the image tower) ...
         assert!(embedder.check(&video).is_ok());
-        // ... and refused by name when the tower was left out.
         let no_video = AneMultimodalEmbedder::new(AneMultimodalOptions {
             modalities: Some(vec![Modality::Text, Modality::Image]),
             ..options()
@@ -1457,9 +1315,7 @@ mod tests {
             audios: vec![media.clone()],
             ..Default::default()
         };
-        // Audio is served by default too (the pinned package opens on the first clip) ...
         assert!(embedder.check(&audio).is_ok());
-        // ... refused by name when its tower was left out ...
         let no_audio = AneMultimodalEmbedder::new(AneMultimodalOptions {
             modalities: Some(vec![Modality::Text, Modality::Image, Modality::Video]),
             ..options()
@@ -1470,7 +1326,6 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("audio"));
-        // ... and, for a package with none pinned, served only from a package given.
         let other = AneMultimodalOptions {
             id: "/some/other/package".into(),
             ..options()

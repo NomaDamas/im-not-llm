@@ -1,12 +1,3 @@
-//! Live smoke check of the native Qwen3-Embedding-0.6B embedder: the CPU and
-//! accelerator vectors of the same texts must agree.
-//!
-//! Needs the model in the Hugging Face cache (or network): run with
-//! `cargo test --release --test qwen3_live -- --ignored --nocapture`.
-//! `INL_TEST_DEVICE=metal|cuda` picks the accelerator (default `auto`, which
-//! is the best device this build has; on a CPU-only build the test then only
-//! compares the CPU with itself and says so).
-
 use inl_text::{DeviceSpec, TextEmbedder, TextOptions};
 use std::str::FromStr;
 
@@ -72,10 +63,6 @@ fn golden() -> Golden {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-/// The default dtype of the device (bf16 on an Ampere-or-newer CUDA GPU, f16 on
-/// Metal, f32 elsewhere) against the fp32 Sentence-Transformers vectors of the
-/// golden texts (1 to 2048 tokens), batched and one text at a time. A text must
-/// not move because other texts share its padded batch.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "live: loads Qwen/Qwen3-Embedding-0.6B on INL_TEST_DEVICE; run with --ignored"]
 async fn default_dtype_matches_the_fp32_reference() {

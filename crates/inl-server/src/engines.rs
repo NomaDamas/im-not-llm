@@ -1,43 +1,25 @@
-//! Wiring the `inl` binary to the concrete engine crates.
-//!
-//! The library (`inl-server`) only knows the [`inl_core::DenseEngine`],
-//! [`inl_core::MultimodalEngine`], [`inl_sparse::SparseEngine`] and
-//! [`inl_late::LateEngine`] traits; this module is the one place that names
-//! the engine crates and turns CLI flags into an [`Engine`] plus the
-//! [`InstanceKey`] that names its state directory.
-
 use inl_core::device::{DeviceSpec, DtypeSpec};
 use inl_core::{InlError, Result};
 use inl_server::{Engine, EngineKind, InstanceKey};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Model served when `--model` is absent, per engine kind.
 pub const DEFAULT_DENSE_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
 pub const DEFAULT_SPARSE_MODEL: &str = "nlpai-lab/KURE-Sparse-nano";
 pub const DEFAULT_MULTIMODAL_MODEL: &str = "google/embeddinggemma-2";
 pub const DEFAULT_LATE_MODEL: &str = inl_late::DEFAULT_MODEL_ID;
 
-/// Engine flags shared by `serve`, `health`, `stop` and `unload`.
 #[derive(Debug, Clone, Default)]
 pub struct EngineArgs {
-    /// Hub repo id or local directory; `None` is the kind's default.
     pub model: Option<String>,
-    /// `auto`, `cpu`, `metal` or `cuda`; `None` is `auto`.
     pub device: Option<String>,
-    /// `auto`, `f32`, `f16` or `bf16`; `None` is the engine default.
     pub dtype: Option<String>,
-    /// Model cache directory; `None` is `INL_CACHE_DIR` / the per-user cache.
     pub cache_dir: Option<PathBuf>,
-    /// Multimodal towers to load (`text`, `image`, `video`, `audio`); `None`
-    /// loads every tower the checkpoint has.
     pub modalities: Option<Vec<String>>,
-    /// The directory of a Neural Engine audio package (`--device ane` only).
     pub audio_package: Option<String>,
 }
 
 impl EngineArgs {
-    /// The model id this invocation uses, defaulted per kind.
     pub fn model_or_default(&self, kind: EngineKind) -> String {
         match &self.model {
             Some(model) if !model.is_empty() => model.clone(),
@@ -45,14 +27,12 @@ impl EngineArgs {
         }
     }
 
-    /// The neutral identity of the model instance (for the state directory).
     pub fn instance_key(&self, kind: EngineKind) -> Result<String> {
         inl_server::instance_key(&InstanceKey {
             model: self.model_or_default(kind),
             device: self.device.clone(),
             dtype: self.dtype.clone(),
             attention: None,
-            // The late encoder's context comes from the checkpoint.
             max_length: match kind {
                 EngineKind::Dense => Some(inl_text::TextOptions::default().max_length),
                 EngineKind::Sparse => Some(inl_sparse::SparseOptions::default().max_length),
@@ -73,13 +53,6 @@ pub fn default_model(kind: EngineKind) -> &'static str {
     }
 }
 
-/// The engine kind a `--model` serves when no kind flag is given, read from
-/// its `config.json`: a ModernBERT checkpoint is a SPLADE encoder (the only
-/// ModernBERT engine), a Qwen3.5 checkpoint a late-interaction encoder (the
-/// only Qwen3.5 engine), anything else a dense text encoder. Multimodal stays
-/// opt-in because the same EmbeddingGemma 2 checkpoint also serves dense.
-/// No `--model` is the dense default and reads nothing. Under `--device ane`
-/// the package's manifest decides (packages carry no `config.json`).
 pub fn detect_kind(args: &EngineArgs) -> Result<EngineKind> {
     let Some(model) = args.model.as_deref().filter(|model| !model.is_empty()) else {
         return Ok(EngineKind::Dense);
@@ -104,10 +77,6 @@ pub fn detect_kind(args: &EngineArgs) -> Result<EngineKind> {
     })
 }
 
-/// The query/passage prefixes a server applies when the caller sends
-/// `input_type`: the checkpoint's own markers, absent for the dense text
-/// encoders (their prompts are caller-supplied) and for the late encoder
-/// (it adds its checkpoint's prompts per role).
 pub fn default_prefixes(kind: EngineKind) -> (Option<String>, Option<String>) {
     match kind {
         EngineKind::Sparse => (Some("[Q] ".to_string()), Some("[D] ".to_string())),
@@ -115,13 +84,6 @@ pub fn default_prefixes(kind: EngineKind) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Build the real engine the CLI asked for. Construction is cheap; the model
-/// loads lazily on the server's first request (or its `load`).
-///
-/// `--device ane` runs a dense or sparse model's Core ML package on the
-/// Apple Neural Engine (`inl-ane`); its graphs are fp16, so no other dtype is
-/// accepted. On Apple silicon it is also the default for models whose
-/// package says so ([`effective_device`]).
 pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     let model = args.model_or_default(kind);
     if effective_device(kind, args).as_deref() == Some(ANE_DEVICE) {
@@ -203,10 +165,8 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     }
 }
 
-/// The `--device` that selects the Apple Neural Engine.
 pub const ANE_DEVICE: &str = "ane";
 
-/// The `--device` values that select the ONNX Runtime sparse encoder.
 pub const ORT_DEVICE: &str = "ort";
 pub const DIRECTML_DEVICE: &str = "directml";
 
@@ -235,11 +195,6 @@ fn ort_sparse_options(
     }))
 }
 
-/// The Neural Engine serves `model` as `kind` here without being asked: an
-/// Apple silicon Mac, no device named (or `auto`), no dtype other than f16
-/// asked for, and a pinned package marked default for this model
-/// (`KnownPackage::default_on_apple`) of the same kind. `--device metal` /
-/// `cpu` opts out.
 fn ane_by_default(kind: EngineKind, model: &str, args: &EngineArgs) -> bool {
     if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         return false;
@@ -259,8 +214,6 @@ fn ane_by_default(kind: EngineKind, model: &str, args: &EngineArgs) -> bool {
     })
 }
 
-/// The device `build` runs `kind` on: `ane` when the Neural Engine is the
-/// default for the model (see [`ane_by_default`]), else what was asked.
 pub fn effective_device(kind: EngineKind, args: &EngineArgs) -> Option<String> {
     if ane_by_default(kind, &args.model_or_default(kind), args) {
         Some(ANE_DEVICE.to_string())
@@ -287,8 +240,6 @@ fn build_ane(kind: EngineKind, model: String, args: &EngineArgs) -> Result<Engin
     #[cfg(target_os = "macos")]
     {
         if kind == EngineKind::Multimodal {
-            // The package has a text and an image tower; `AneMultimodalOptions`
-            // refuses `video` and `audio` by name.
             let options = inl_ane::AneMultimodalOptions {
                 id: model,
                 cache_dir: args.cache_dir.clone(),
@@ -432,7 +383,6 @@ mod tests {
     fn the_neural_engine_serves_multimodal_text_and_images() {
         let engine = ane(EngineKind::Multimodal, None).unwrap();
         assert_eq!(engine.kind(), EngineKind::Multimodal);
-        // Naming the towers is fine as long as each is one the package has.
         let towers = |names: &[&str]| {
             build(
                 EngineKind::Multimodal,
@@ -452,7 +402,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_neural_engine_serves_audio_by_default_from_the_pinned_package() {
-        // Building reads nothing: the pinned package is fetched when the first clip comes.
         for modalities in [None, Some(vec!["text".to_string(), "audio".to_string()])] {
             let engine = build(
                 EngineKind::Multimodal,
@@ -470,7 +419,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn the_neural_engine_serves_audio_from_an_audio_package_directory() {
-        // Building reads nothing: the package is opened by the first request.
         let engine = build(
             EngineKind::Multimodal,
             &EngineArgs {
@@ -525,7 +473,6 @@ mod tests {
         let on_apple = cfg!(all(target_os = "macos", target_arch = "aarch64"));
         let ane = on_apple.then(|| ANE_DEVICE.to_string());
         assert_eq!(device(EngineKind::Dense, None, None, None), ane);
-        // Off Apple silicon the requested device passes through untouched.
         let passed_through =
             |device: Option<&str>| (!on_apple).then(|| device.map(str::to_string)).flatten();
         assert_eq!(
@@ -533,13 +480,11 @@ mod tests {
             ane.clone().or_else(|| passed_through(Some("auto")))
         );
         assert_eq!(device(EngineKind::Sparse, None, None, Some("f16")), ane);
-        // An explicit device or a dtype the graphs do not run keeps candle.
         assert_eq!(
             device(EngineKind::Dense, None, Some("metal"), None).as_deref(),
             Some("metal")
         );
         assert_eq!(device(EngineKind::Dense, None, None, Some("f32")), None);
-        // EmbeddingGemma 2 stays out of fp16 unless asked for.
         assert_eq!(
             device(
                 EngineKind::Dense,
@@ -550,7 +495,6 @@ mod tests {
             None
         );
         assert_eq!(device(EngineKind::Multimodal, None, None, None), None);
-        // A sparse package never serves dense, nor the reverse.
         assert_eq!(
             device(EngineKind::Dense, Some(DEFAULT_SPARSE_MODEL), None, None),
             None

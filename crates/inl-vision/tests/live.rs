@@ -1,7 +1,3 @@
-//! Live tests: run the real checkpoint on the CPU and (on macOS) Metal and
-//! check the two agree. `#[ignore]`d; run with
-//! `HF_HOME=... cargo test -p inl-vision --release --test live -- --ignored`.
-
 mod common;
 
 use common::*;
@@ -19,8 +15,6 @@ async fn embed_on(device: DeviceSpec) -> Option<Vec<f32>> {
     let mut options = MultimodalOptions::default()
         .with_id("google/embeddinggemma-2")
         .with_device(device);
-    // The CPU reference pass takes minutes on a slow or shared host; the
-    // engine's default deadline is sized for serving, not for this check.
     if device == DeviceSpec::Cpu {
         options.timeout_seconds = 3600;
     }
@@ -49,9 +43,6 @@ async fn cpu_and_accelerator_agree() {
     eprintln!("cpu image-only cosine vs reference = {cos:.8}");
     assert!(cos > 0.9999);
 
-    // `INL_TEST_DEVICE` picks the accelerator, as the text live tests do; the
-    // default is Metal on macOS (the device this test was written for) and CPU
-    // elsewhere, where there is no accelerator to compare against.
     let default = if cfg!(target_os = "macos") {
         "metal"
     } else {

@@ -1,18 +1,3 @@
-//! [`AneEmbedder`] (a [`DenseEngine`]) and [`AneSparseEncoder`] (a
-//! [`SparseEngine`]) over a model package on the Neural Engine.
-//!
-//! Load: resolve the package (download and check every byte against the
-//! pinned manifest), compile it for this Mac once, load each function the
-//! context length needs, and run the package's self-test on every one of
-//! them (the Neural Engine compiler has miscompiled graphs before; a package
-//! that does not reproduce its reference embeddings is never served).
-//!
-//! Embed: tokenize, plan calls that pack short texts together, fill each
-//! call's inputs and run it. Calls run one at a time: the Neural Engine is a
-//! single device, so concurrency would only interleave them. A SPLADE call
-//! returns the per-block max of every text's shifted logits; the host
-//! finishes each text's term weights from its own blocks.
-
 use crate::coreml::{self, Function};
 use crate::layout::{self, Call, Family, Segment, SPLADE_BLOCK};
 use crate::multimodal::{check_audio_tokens, AudioSlot, VisionRuntime};
@@ -32,23 +17,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokenizers::{PostProcessor, Tokenizer, TruncationDirection};
 
-/// Context length when the options name none (the native engines' default).
 pub const DEFAULT_MAX_LENGTH: usize = 2048;
-/// Deadline of one Neural Engine call.
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
 
-/// Settings of an [`AneEmbedder`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AneOptions {
-    /// A known model id (see [`crate::KNOWN_PACKAGES`]), its package repo,
-    /// or a local package directory.
     pub id: String,
-    /// Model cache directory; `None` uses the shared cache.
     pub cache_dir: Option<PathBuf>,
-    /// Context length in tokens; capped at the longest function the package
-    /// has. Longer texts are truncated.
     pub max_length: usize,
-    /// Deadline of one Neural Engine call, in seconds.
     pub timeout_seconds: u64,
 }
 
@@ -63,11 +39,8 @@ impl Default for AneOptions {
     }
 }
 
-/// A Neural Engine call that never returns strands its thread; every
-/// embedder in the process then fails fast.
 pub(crate) static ANE_DEADLINE: BatchDeadline = BatchDeadline::new();
 
-/// A dense text embedder over a Neural Engine package.
 pub struct AneEmbedder {
     ane: Ane,
 }
@@ -80,8 +53,6 @@ impl AneEmbedder {
     }
 }
 
-/// A learned-sparse (SPLADE) encoder over a Neural Engine package. Texts
-/// are encoded exactly as given: the caller adds `[Q] ` / `[D] `.
 pub struct AneSparseEncoder {
     ane: Ane,
 }
@@ -94,63 +65,41 @@ impl AneSparseEncoder {
     }
 }
 
-/// What the engines share: one package, loaded once, its calls serialized.
 pub(crate) struct Ane {
     pub(crate) options: AneOptions,
-    /// The engine serves a sparse package (else a dense one).
     sparse: bool,
-    /// The engine serves images: the package's vision half is loaded too.
     with_vision: bool,
-    /// The directory of the audio package, when the engine serves audio.
     audio_package: Option<String>,
     pub(crate) slot: LoadSlot<Arc<Loaded>>,
-    /// Serializes requests ahead of the per-call deadline.
     pub(crate) gate: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct Loaded {
     pub(crate) family: Family,
     pub(crate) tokenizer: Tokenizer,
-    /// Tokens the tokenizer adds around a text (bos/eos).
     specials: usize,
     pub(crate) max_length: usize,
     pub(crate) lengths: Vec<usize>,
-    /// Width of a text's vector: the dense dimension, or the sparse term
-    /// space.
     pub(crate) dimension: usize,
     pub(crate) table: TokenTable,
     head: Head,
-    /// The image half, when the engine serves images.
     pub(crate) vision: Option<VisionRuntime>,
-    /// The audio half, when the engine serves audio; its package opens on the first clip.
     pub(crate) audio: AudioSlot,
-    /// Functions loaded so far, by length. A function is created on the first
-    /// call that needs it: loading all of them (eight for SPLADE) costs about
-    /// 2 s of a cold start, and a query only ever touches the smallest.
     functions: Mutex<BTreeMap<usize, Function>>,
-    /// What loading and checking any one function needs.
     pub(crate) source: FunctionSource,
 }
 
-/// Everything needed to load one function after `Loaded::load` returned.
 pub(crate) struct FunctionSource {
     mlmodelc: PathBuf,
     specs: BTreeMap<usize, FunctionSpec>,
-    /// The package's self-test, kept to check each function as it loads.
     pub(crate) selftest: SelfTestData,
 }
 
-/// How a call's output becomes one vector per text.
 enum Head {
-    /// Row k of the output is text k's embedding.
     Dense,
     Splade(Splade),
 }
 
-/// The host half of SPLADE pooling: the graph returns, per 8-row block, the
-/// max of `relu(logit - shift) * keep`; a text's weights are the max over
-/// its blocks with the masked vocabulary zeroed, `ln(1 + x)`, max-folded onto
-/// canonical terms (all monotone or per term, so they commute with the max).
 struct Splade {
     prefix: Vec<u32>,
     masked: Vec<usize>,
@@ -184,8 +133,6 @@ impl Splade {
         })
     }
 
-    /// Term weights (`dimension` wide) of `segment` from a call's
-    /// `[S / 8, vocab]` block maxima.
     fn weights(&self, out: &[f32], segment: &Segment, dimension: usize) -> Vec<f32> {
         let vocab = self.vocab;
         let first = segment.offset / SPLADE_BLOCK;
@@ -210,7 +157,6 @@ impl Splade {
         let mut folded = vec![0f32; dimension];
         for (&max, &term) in pooled.iter().zip(canonical) {
             let slot = &mut folded[term as usize];
-            // ln_1p is monotone: fold the maxima, take the log once per term.
             if max > *slot {
                 *slot = max;
             }
@@ -289,16 +235,12 @@ impl Ane {
             .map_err(|error| InlError::Inference(format!("ANE tokenizer join failed: {error}")))?
     }
 
-    /// One vector per text, in order.
     async fn vectors(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
         ANE_DEADLINE.ensure_healthy("ANE embedding")?;
         let loaded = self.loaded().await?;
-        // Tokenizing needs no device, so it runs outside the gate, and each
-        // call takes the gate on its own: a request of many calls would
-        // otherwise starve every short one behind it.
         let tokenizing = Arc::clone(&loaded);
         let ids = Arc::new(
             ANE_DEADLINE
@@ -380,8 +322,6 @@ impl Loaded {
             hidden,
             family.row_scale(),
         )?;
-        // Validate every function's declared inputs now (cheap, no Core ML), but
-        // create none: each is loaded by the first call that needs it.
         let mut specs = BTreeMap::new();
         for &length in &lengths {
             let name = family.function_name(length);
@@ -439,8 +379,6 @@ impl Loaded {
         Ok(loaded)
     }
 
-    /// Token ids per text, truncated to `max_length` with the special tokens
-    /// kept (so a last-token or eos-sensitive pooling still sees them).
     fn token_ids(&self, texts: &[String]) -> Result<Vec<Vec<u32>>> {
         let room = self.max_length.saturating_sub(self.specials).max(1);
         texts
@@ -476,13 +414,11 @@ impl Loaded {
             .collect()
     }
 
-    /// Run one call; returns the whole `[K, dim]` output, row k = segment k.
     fn run(&self, call: &Call, ids: &[Vec<u32>]) -> Result<Vec<f32>> {
         self.ensure_function(call.length)?;
         self.run_loaded(call, ids)
     }
 
-    /// [`Self::run`] for a function that is already in `functions`.
     fn run_loaded(&self, call: &Call, ids: &[Vec<u32>]) -> Result<Vec<f32>> {
         let mut functions = self.functions.lock();
         let function = functions
@@ -490,7 +426,6 @@ impl Loaded {
             .expect("the function is loaded");
         let hidden = self.table.hidden();
         let embeds = function.input("inputs_embeds");
-        // Alignment gaps between texts are padding rows too.
         embeds.fill(half::f16::ZERO);
         for segment in &call.segments {
             let rows =
@@ -503,9 +438,6 @@ impl Loaded {
         Ok(out)
     }
 
-    /// Run `call` with its `inputs_embeds` rows already built: `rows[item]` is
-    /// item's `[len, hidden]` fp16 rows (a text's token rows, or a mix of token
-    /// rows and an image's soft tokens). Dense packages only.
     pub(crate) fn run_rows(&self, call: &Call, rows: &[Vec<half::f16>]) -> Result<Vec<f32>> {
         self.ensure_function(call.length)?;
         let mut functions = self.functions.lock();
@@ -527,8 +459,6 @@ impl Loaded {
         Ok(out)
     }
 
-    /// Every input of `call`'s function except `inputs_embeds`: masks, pooling
-    /// and (SPLADE) the keep mask.
     fn fill_inputs(&self, function: &mut Function, call: &Call, ids: &[Vec<u32>]) {
         for &name in &self.family.input_names(call.length)[1..] {
             match (&self.head, name) {
@@ -546,15 +476,10 @@ impl Loaded {
         }
     }
 
-    /// Whether text function `length` is already loaded (a first call also pays
-    /// for compiling it for the Neural Engine).
     pub(crate) fn text_function_loaded(&self, length: usize) -> bool {
         self.functions.lock().contains_key(&length)
     }
 
-    /// Load function `length` if no call has used it yet, then check it against
-    /// the package's reference embeddings before it serves anything. A function
-    /// that fails its check is not kept: the next call retries, and fails again.
     fn ensure_function(&self, length: usize) -> Result<()> {
         if self.functions.lock().contains_key(&length) {
             return Ok(());
@@ -579,8 +504,6 @@ impl Loaded {
         Ok(self.rows(call, &out))
     }
 
-    /// Each text's vector from a call's output: a dense function's row k, or
-    /// a SPLADE function's blocks of text k turned into term weights.
     fn rows(&self, call: &Call, out: &[f32]) -> Vec<(usize, Vec<f32>)> {
         call.segments
             .iter()
@@ -595,10 +518,6 @@ impl Loaded {
             .collect()
     }
 
-    /// Every loaded function reproduces the package's reference embeddings.
-    /// Check function `length` against the package's reference embeddings. The
-    /// run goes through [`Self::run`] without its lazy load, so the function is
-    /// exercised exactly as a request will use it.
     fn self_test_function(&self, length: usize) -> Result<()> {
         let data = &self.source.selftest;
         let function_name = self.family.function_name(length);
@@ -675,8 +594,6 @@ impl Loaded {
     }
 }
 
-/// The package's self-test, read once at load; each function is checked against
-/// it when it first loads.
 pub(crate) struct SelfTestData {
     pub(crate) spec: SelfTest,
     pub(crate) blob: Vec<u8>,
@@ -691,17 +608,10 @@ impl SelfTestData {
     }
 }
 
-/// The compiled model of `package`, compiling it on first use. The package
-/// files are hashed once per manifest; later loads check their sizes.
 fn compiled_model(package: &Package, cache: &Path) -> Result<PathBuf> {
     compiled_part(package, Part::Text, cache)
 }
 
-/// The compiled model of one half of `package`, compiling it on first use. Each
-/// half keeps its own verification stamp and is compiled without touching the
-/// other: adding the vision half to a cache that has only the text half does
-/// not recompile the text, and a text-only caller never reads the vision files.
-/// (The text half keeps the stamp name `verified` it has always had.)
 pub(crate) fn compiled_part(package: &Package, part: Part, cache: &Path) -> Result<PathBuf> {
     let dir = package::compiled_dir(package, cache);
     let (name, spec, stamp_name) = match part {
@@ -771,7 +681,6 @@ pub(crate) struct SelfTest {
     bin: String,
     pub(crate) tolerance: BTreeMap<String, Tolerance>,
     doc_ids: Option<Vec<u32>>,
-    /// The `[512, 8]` projection the vision tests compare image tokens through.
     pub(crate) digest: Option<BlobRef>,
     pub(crate) tests: Vec<SelfTestCase>,
 }
@@ -780,7 +689,6 @@ pub(crate) struct SelfTest {
 pub(crate) struct Tolerance {
     pub(crate) min_cos: f64,
     zero_rows_max_abs: Option<f64>,
-    /// Vision tests: the largest relative error of the projected tokens.
     pub(crate) max_rel_err: Option<f64>,
 }
 
@@ -790,9 +698,7 @@ pub(crate) struct SelfTestCase {
     pub(crate) kind: String,
     sequences: Option<Vec<Vec<u32>>>,
     doc_rows: Option<usize>,
-    /// Vision tests: the procedural image's patch grid (columns, rows).
     pub(crate) grid: Option<[usize; 2]>,
-    /// Vision tests: soft tokens the image produces.
     pub(crate) valid_tokens: Option<usize>,
     pub(crate) expected: BlobRef,
 }

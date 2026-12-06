@@ -1,47 +1,20 @@
-//! Attention backends for the native Qwen3 embedder.
-//!
-//! The reference ("eager") attention materializes a `[batch, heads, seq, seq]`
-//! score tensor and then makes several same-sized copies of it per layer
-//! (scale, mask, softmax). That tensor, not the model weights, dominates peak
-//! memory once chunks reach a few hundred tokens: one pass of four 2048-token
-//! inputs holds roughly 5 GiB of attention temporaries on top of the weights.
-//!
-//! Every backend computes the same function; they differ in how much of the
-//! score matrix exists at once:
-//!
-//! * [`AttentionBackend::MetalSdpa`] - candle's fused scaled-dot-product
-//!   attention kernel. The score matrix is never materialized.
-//! * [`AttentionBackend::CpuFlash`] - candle's CPU flash attention, run on one
-//!   unpadded sequence at a time. The score matrix is never materialized.
-//! * [`AttentionBackend::Tiled`] - eager attention over blocks of
-//!   [`QUERY_TILE`] query rows, so scores are bounded by
-//!   `batch x heads x QUERY_TILE x seq`. Works on every device.
-//! * [`AttentionBackend::Eager`] - the reference implementation.
-
 use crate::error::{InlError, Result as InlResult};
 use candle_core::{DType, Device, Result, Tensor, D};
 
-/// Query rows processed per block by [`AttentionBackend::Tiled`].
 pub const QUERY_TILE: usize = 256;
 
 /// Additive mask value for a masked key (matches the reference implementation;
 /// finite so that fully masked padding rows stay finite after softmax).
 const MASK_VALUE: f32 = -1e4;
 
-/// Head sizes the Metal SDPA kernel is instantiated for.
 const METAL_SDPA_HEAD_DIMS: [usize; 8] = [32, 64, 72, 80, 96, 128, 256, 512];
 
-/// What the user asked for (`embedder.attention`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AttentionRequest {
-    /// Fastest backend the device supports.
     #[default]
     Auto,
-    /// Reference implementation (materializes the full score matrix).
     Eager,
-    /// Eager attention over query tiles; any device.
     Tiled,
-    /// The device's fused kernel; an error when the device has none.
     Fused,
 }
 
@@ -59,7 +32,6 @@ impl AttentionRequest {
     }
 }
 
-/// The implementation chosen for a loaded model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionBackend {
     MetalSdpa,
@@ -69,7 +41,6 @@ pub enum AttentionBackend {
 }
 
 impl AttentionBackend {
-    /// Pick the backend for `request` on `device`.
     pub fn resolve(
         request: AttentionRequest,
         device: &Device,
@@ -111,9 +82,6 @@ impl AttentionBackend {
         }
     }
 
-    /// Query rows of the score matrix alive at once for a batch padded to
-    /// `padded` tokens; the planner multiplies this by
-    /// `rows x heads x dtype_bytes x padded` to bound attention scratch.
     pub fn score_rows(self, padded: usize) -> usize {
         match self {
             Self::Eager => padded,
@@ -127,12 +95,8 @@ impl AttentionBackend {
     }
 }
 
-/// Padding description of one forward pass.
 pub struct BatchMask {
-    /// Left-padding length of every row.
     pad_lens: Vec<usize>,
-    /// `[batch, 1, seq, seq]` additive causal + padding mask in the model dtype,
-    /// only built for backends that read it.
     additive: Option<Tensor>,
 }
 
@@ -159,14 +123,6 @@ impl BatchMask {
     }
 }
 
-/// Causal mask plus a mask for the keys that are left padding, `[batch, 1, seq, seq]`
-/// in the model dtype.
-///
-/// Built from four small device ops rather than as a host `batch x seq x seq`
-/// vector: writing that vector and uploading it costs milliseconds per MiB on a
-/// discrete GPU (a pageable host->device copy runs near 0.7 GB/s, and the
-/// zeroed `Vec` is a second pass over the same memory), while the same values
-/// come out of elementwise kernels over data that is already on the device.
 fn additive_mask(
     pad_lens: &[usize],
     seq_len: usize,
@@ -176,12 +132,10 @@ fn additive_mask(
     let positions = Tensor::arange(0u32, seq_len as u32, device)?;
     let query_col = positions.reshape((seq_len, 1))?;
     let key_row = positions.reshape((1, seq_len))?;
-    // `key > query` for the causal part ...
     let future = key_row
         .broadcast_gt(&query_col)?
         .to_dtype(dtype)?
         .affine(f64::from(MASK_VALUE), 0.0)?;
-    // ... and `key < pad` for the left padding of each row.
     let pads = Tensor::from_vec(
         pad_lens.iter().map(|&pad| pad as u32).collect::<Vec<u32>>(),
         (pad_lens.len(), 1, 1),
@@ -192,13 +146,9 @@ fn additive_mask(
         .broadcast_lt(&pads)?
         .to_dtype(dtype)?
         .affine(f64::from(MASK_VALUE), 0.0)?;
-    // Broadcasting `[seq, seq]` against `[batch, 1, seq]` sums the two masks;
-    // a key that is both in the future and padding therefore keeps twice the
-    // value, exactly as the reference `value += MASK_VALUE` twice did.
     future.broadcast_add(&padding)?.unsqueeze(1)
 }
 
-/// Grouped-query attention: `[B, Nkv, T, D]` -> `[B, Nkv * n_rep, T, D]`.
 fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
     if n_rep == 1 {
         return Ok(x.clone());
@@ -209,9 +159,6 @@ fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
         .reshape((batch, n_kv * n_rep, seq, dim))
 }
 
-/// Attention over `q: [B, Nh, T, D]` and `k, v: [B, Nkv, T, D]`; returns
-/// `[B, Nh, T, D]`. Rows of left padding are unspecified (the caller only reads
-/// real tokens).
 pub fn attend(
     backend: AttentionBackend,
     q: &Tensor,
@@ -277,8 +224,6 @@ fn tiled(
     Tensor::cat(&blocks, 2)
 }
 
-/// Flash attention is called per sequence on its real tokens only, which also
-/// removes the padding mask.
 fn cpu_flash(q: &Tensor, k: &Tensor, v: &Tensor, pad_lens: &[usize], scale: f32) -> Result<Tensor> {
     let (batch, heads, seq, dim) = q.dims4()?;
     let mut rows = Vec::with_capacity(batch);
@@ -322,7 +267,6 @@ mod tests {
     const KV_HEADS: usize = 2;
     const DIM: usize = 32;
 
-    /// Deterministic pseudo-random values in [-0.5, 0.5).
     fn pseudo(len: usize, seed: u32) -> Vec<f32> {
         let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
         (0..len)
@@ -379,7 +323,6 @@ mod tests {
         .expect("to f32")
     }
 
-    /// Largest absolute difference over the rows that carry real tokens.
     fn max_diff_on_real_rows(a: &Tensor, b: &Tensor, pads: &[usize]) -> f32 {
         pads.iter()
             .enumerate()
@@ -400,9 +343,8 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::needless_range_loop)] // `query` and `key` are positions the mask depends on
+    #[allow(clippy::needless_range_loop)]
     fn additive_mask_matches_the_reference_formula() {
-        // Locks the exact values the slice-filled builder must produce.
         let device = Device::Cpu;
         let seq = 7usize;
         let pads = vec![0usize, 3, 7];
@@ -434,7 +376,6 @@ mod tests {
     #[test]
     fn tiled_and_flash_match_eager_on_padded_batches() {
         let device = Device::Cpu;
-        // Mixed padding, including a row with none and a row that is almost all padding.
         let case = case(&device, &[0, 5, 11, 2], 13);
         let eager = run(AttentionBackend::Eager, &case, &device, DType::F32);
         for backend in [AttentionBackend::Tiled, AttentionBackend::CpuFlash] {
@@ -465,7 +406,6 @@ mod tests {
             HEADS / KV_HEADS,
         )
         .expect("eager");
-        // 17 rows in blocks of 5: three full blocks and a remainder.
         let blocks = tiled(
             &case.q,
             &case.k,
@@ -482,7 +422,6 @@ mod tests {
 
     #[test]
     fn padding_does_not_change_real_rows() {
-        // The same sequence alone and inside a batch where it is left padded must agree.
         let device = Device::Cpu;
         let long = case(&device, &[0], 9);
         let padded = Case {
@@ -556,7 +495,6 @@ mod tests {
             AttentionBackend::resolve(AttentionRequest::Auto, &cpu, DType::F32, 128).unwrap(),
             AttentionBackend::CpuFlash
         );
-        // The CPU kernel only handles f32; half precision falls back to tiling.
         assert_eq!(
             AttentionBackend::resolve(AttentionRequest::Auto, &cpu, DType::F16, 128).unwrap(),
             AttentionBackend::Tiled

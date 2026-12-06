@@ -26,8 +26,6 @@ struct Loaded {
     provider: Provider,
 }
 
-/// The ONNX Runtime learned-sparse encoder: same contract as
-/// `inl_sparse::SparseEncoder`, selectable device and precision.
 pub struct OrtSparseEncoder {
     options: OrtSparseOptions,
     inner: LoadSlot<Arc<Loaded>>,
@@ -103,7 +101,6 @@ fn build_session(
 }
 
 impl OrtSparseEncoder {
-    /// Nothing is loaded yet: the first encode (or [`Self::identity`]) does it.
     pub fn new(options: OrtSparseOptions) -> Result<Self> {
         options.validate()?;
         Ok(Self {
@@ -136,7 +133,6 @@ impl OrtSparseEncoder {
             .await
     }
 
-    /// The sparse space this encoder produces. Loads the model if needed.
     pub async fn identity(&self) -> Result<EngineInfo> {
         let loaded = self.loaded().await?;
         Ok(EngineInfo {
@@ -157,7 +153,6 @@ impl OrtSparseEncoder {
         }
     }
 
-    /// Encode documents: the passage marker is prepended to every input.
     pub async fn encode_passages(&self, texts: &[String]) -> Result<Vec<SparseVector>> {
         let inputs = texts
             .iter()
@@ -166,7 +161,6 @@ impl OrtSparseEncoder {
         self.encode_inputs(inputs).await
     }
 
-    /// Encode one query: the query marker is prepended.
     pub async fn encode_query(&self, text: &str) -> Result<SparseVector> {
         self.encode_inputs(vec![Self::prefixed(&self.options.query_prefix, text)])
             .await?
@@ -199,7 +193,6 @@ impl OrtSparseEncoder {
         .map_err(|error| ort_error("encode join failed", error))?
     }
 
-    /// Release the session; the next call reloads it.
     pub async fn unload(&self) -> bool {
         self.inner.unload().await
     }

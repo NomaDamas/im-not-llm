@@ -1,28 +1,3 @@
-//! EmbeddingGemma 2 text tower for the in-process native embedder.
-//!
-//! Written against the reference implementation of
-//! `google/embeddinggemma-2` (`transformers` `EmbeddingGemma2TextModel`,
-//! Apache-2.0) and the checkpoint's Sentence-Transformers pipeline: masked mean
-//! pooling, then L2 normalization. Only the text modality is loaded; the
-//! vision and audio towers and their projections in the checkpoint are never
-//! read. What the architecture does:
-//!
-//! * a bidirectional encoder: no causal mask, no KV cache;
-//! * 24 layers, every sixth one `full_attention` (wider heads, one KV head, a
-//!   1e6 rotary base) and the rest `sliding_attention` (a symmetric window of
-//!   `|q - kv| <= sliding_window` tokens, a 1e4 base);
-//! * attention scores are not scaled (`scaling = 1`): q and k are RMS
-//!   normalized per head instead, and v is normalized without a weight;
-//! * four norms per layer around attention and the MLP, then a third residual
-//!   block (the per-layer embedding gate) and a learned per-layer scalar;
-//! * per-layer embeddings are projection-only: derived from the scaled token
-//!   embeddings, with no extra lookup table;
-//! * the final hidden state is projected from `hidden_size` to
-//!   `embedding_dim`. A linear map commutes with mean pooling, so the pooled
-//!   vector is projected once instead of every token.
-//!
-//! The checkpoint overflows float16, so only f32 and bf16 are accepted.
-
 use crate::qwen3::{AttentionBackend, AttentionRequest, LoadOptions};
 use candle_core::{DType, Device, Result, Tensor};
 use inl_core::hub::ModelSource;
@@ -39,7 +14,6 @@ use tokenizers::{PaddingDirection, PaddingParams, PaddingStrategy, Tokenizer, Tr
 /// rows through `0 * NaN` in the value product.
 const MASKED: f32 = -1e9;
 
-/// `model_type` of the checkpoint's `config.json`.
 pub const MODEL_TYPE: &str = "embedding_gemma2";
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,14 +41,12 @@ struct RopeByKind {
     sliding_attention: RopeParameters,
 }
 
-/// Per-layer overrides of the head shape (the full-attention layers).
 #[derive(Deserialize, Debug, Clone)]
 struct LayerOverride {
     head_dim: Option<usize>,
     num_key_value_heads: Option<usize>,
 }
 
-/// The `text_config` of the checkpoint.
 #[derive(Deserialize, Debug, Clone)]
 pub struct Config {
     vocab_size: usize,
@@ -88,18 +60,15 @@ pub struct Config {
     rms_norm_eps: f64,
     #[serde(default)]
     attention_bias: bool,
-    /// Inclusive radius of the symmetric window of the sliding layers.
     sliding_window: usize,
     layer_types: Vec<LayerKind>,
     hidden_size_per_layer_input: usize,
     embedding_dim: usize,
     rope_parameters: RopeByKind,
-    /// Keyed by zero-padded layer index (`"05"`).
     #[serde(default)]
     per_layer_config: HashMap<String, LayerOverride>,
 }
 
-/// The checkpoint nests the text config next to the vision and audio ones.
 #[derive(Deserialize)]
 struct CheckpointConfig {
     model_type: String,
@@ -114,7 +83,6 @@ struct LayerShape {
 }
 
 impl Config {
-    /// Parse a checkpoint's `config.json`.
     pub fn parse(bytes: &[u8]) -> InlResult<Self> {
         let checkpoint: CheckpointConfig = serde_json::from_slice(bytes).map_err(|error| {
             InlError::Inference(format!(
@@ -200,7 +168,6 @@ impl Config {
         }
     }
 
-    /// Length of the embedding the model returns.
     pub fn embedding_dim(&self) -> usize {
         self.embedding_dim
     }
@@ -253,9 +220,6 @@ impl Module for Mlp {
     }
 }
 
-/// The per-layer embedding gate: a bottleneck down to
-/// `hidden_size_per_layer_input`, multiplied elementwise by this layer's slice
-/// of the per-layer embeddings, and back.
 struct PleBlock {
     input_gate: Linear,
     projection: Linear,
@@ -282,8 +246,6 @@ impl PleBlock {
     }
 }
 
-/// `cos` / `sin` of every position below the context, `[positions, head_dim / 2]`
-/// in the model dtype: the layout [`candle_nn::rotary_emb::rope`] reads.
 struct RotaryTable {
     cos: Tensor,
     sin: Tensor,
@@ -318,13 +280,11 @@ impl RotaryTable {
         })
     }
 
-    /// `[seq, head_dim / 2]` contiguous rows.
     fn rows(&self, seq: usize) -> Result<(Tensor, Tensor)> {
         Ok((self.cos.narrow(0, 0, seq)?, self.sin.narrow(0, 0, seq)?))
     }
 }
 
-/// The half-split rotary the fused kernel applies, kept as the test reference.
 #[cfg(test)]
 fn rotate_half(x: &Tensor) -> Result<Tensor> {
     use candle_core::D;
@@ -349,7 +309,6 @@ struct Attention {
     o_proj: Linear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
-    /// All-ones weight of the weightless value norm.
     v_ones: Tensor,
     eps: f32,
     heads: usize,
@@ -376,9 +335,6 @@ impl Attention {
         })
     }
 
-    /// `mask` is additive, `[batch, 1, seq, seq]` in f32 (for eager) or in
-    /// the model dtype (for Metal SDPA); `None` lets every position attend to
-    /// every other.
     fn forward(
         &self,
         hidden: &Tensor,
@@ -507,9 +463,6 @@ impl Layer {
     }
 }
 
-/// Additive attention mask for one layer kind: a position attends to the real
-/// tokens of its own row, and for a sliding layer only to those within `window`
-/// positions. `None` when nothing is masked at all.
 fn attention_mask(
     lens: &[usize],
     seq: usize,
@@ -592,8 +545,6 @@ impl Gemma2Model {
         };
         let sliding_rotary = table(LayerKind::Sliding, &cfg.rope_parameters.sliding_attention)?;
         let full_rotary = table(LayerKind::Full, &cfg.rope_parameters.full_attention)?;
-        // The reference multiplies by the scale cast to the weight dtype, so in
-        // bf16 sqrt(512) = 22.627 rounds to 22.625.
         let exact = (cfg.hidden_size as f64).sqrt();
         let embed_scale = if dtype == DType::BF16 {
             f64::from(
@@ -623,23 +574,15 @@ impl Gemma2Model {
         })
     }
 
-    /// Scaled token embeddings `[batch, seq, hidden_size]` for `input_ids`.
     fn embed_ids(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.embed_tokens.forward(input_ids)? * self.embed_scale
     }
 
-    /// The unit-length embedding of every row, `[batch, embedding_dim]`.
-    /// `lens` are the real token counts; rows are right padded to `seq`.
     fn forward_pooled(&self, input_ids: &Tensor, lens: &[usize]) -> Result<Tensor> {
         let embeds = self.embed_ids(input_ids)?;
         self.forward_pooled_from_embeds(&embeds, lens)
     }
 
-    /// Like [`Self::forward_pooled`] but starting from already-built
-    /// `inputs_embeds` `[batch, seq, hidden_size]`. The interleaved multimodal
-    /// path uses this: vision soft tokens replace the placeholder rows before
-    /// the tower runs, and the per-layer embeddings (PLE) are derived from the
-    /// merged embedding, exactly as the reference does.
     fn forward_pooled_from_embeds(&self, embeds: &Tensor, lens: &[usize]) -> Result<Tensor> {
         let (batch, seq, _) = embeds.dims3()?;
         if lens.len() != batch {
@@ -671,7 +614,6 @@ impl Gemma2Model {
         }
         let hidden = hidden.apply(&self.norm)?;
 
-        // Mean over each row's real tokens, as one batched matmul.
         let mut weights = vec![0f32; batch * seq];
         for (row, &len) in lens.iter().enumerate() {
             let share = 1.0 / len.max(1) as f32;
@@ -797,27 +739,18 @@ impl Gemma2Embedder {
         self.model.backend
     }
 
-    /// The compute device the weights live on.
     pub fn device(&self) -> &Device {
         &self.model.device
     }
 
-    /// Width of a row of `inputs_embeds` (the text tower's hidden size).
     pub fn hidden_size(&self) -> usize {
         self.model.cfg.hidden_size
     }
 
-    /// Scaled token embeddings `[batch, seq, hidden_size]`, the same values the
-    /// tower starts from. Callers that interleave multimodal soft tokens build
-    /// `inputs_embeds` by overwriting placeholder rows of this tensor.
     pub fn token_embeddings(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.model.embed_ids(input_ids)
     }
 
-    /// Mean-pooled, projected, unit-length embeddings from prebuilt
-    /// `inputs_embeds` `[batch, seq, hidden_size]`; `lens` are the real token
-    /// counts per row. This is [`Self::embed`] without the tokenizer, for
-    /// callers that inject soft tokens into the sequence.
     pub fn embed_from_embeds(
         &self,
         inputs_embeds: &Tensor,
@@ -828,7 +761,6 @@ impl Gemma2Embedder {
             .to_vec2::<f32>()
     }
 
-    /// Unit-length embeddings, one per input.
     pub fn embed<S: AsRef<str>>(&self, texts: &[S]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -861,27 +793,15 @@ impl Gemma2Embedder {
     }
 }
 
-/// EmbeddingGemma 2 prompt templates, from the model card. The prompts are
-/// caller-controlled: [`crate::TextEmbedder`] never applies one silently. Use
-/// [`Gemma2Task::apply`] to build the prefixed text, or configure the matching
-/// `query_prefix` / `passage_prefix` on [`crate::TextOptions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gemma2Task {
-    /// A search query: `task: search result | query: {text}`.
     SearchQuery,
-    /// A plain query: `task: query | query: {text}`.
     Query,
-    /// `task: question answering | query: {text}`.
     QuestionAnswering,
-    /// `task: fact checking | query: {text}`.
     FactChecking,
-    /// `task: classification | query: {text}`.
     Classification,
-    /// `task: clustering | query: {text}`.
     Clustering,
-    /// `task: code retrieval | query: {text}`.
     CodeRetrieval,
-    /// A document without a title: `title: none | text: {text}`.
     Document,
 }
 
@@ -899,25 +819,21 @@ impl Gemma2Task {
         }
     }
 
-    /// The constant prefix the template puts before `{text}`.
     pub fn prefix(self) -> &'static str {
         self.template()
             .strip_suffix("{text}")
             .expect("every template ends in {text}")
     }
 
-    /// `text` with this task's prefix applied.
     pub fn apply(self, text: &str) -> String {
         format!("{}{text}", self.prefix())
     }
 
-    /// True for the query-side tasks (everything but [`Gemma2Task::Document`]).
     pub fn is_query(self) -> bool {
         !matches!(self, Self::Document)
     }
 }
 
-/// `title: {title} | text: {text}` for a titled document.
 pub fn gemma2_document(title: &str, text: &str) -> String {
     format!("title: {title} | text: {text}")
 }
@@ -1058,9 +974,7 @@ mod tests {
             .unwrap();
         let rows = mask.reshape((2, 4, 4)).unwrap().to_vec3::<f32>().unwrap();
         let allowed = |row: usize, query: usize, key: usize| rows[row][query][key] == 0.0;
-        // Row 0 has two real tokens: keys 2 and 3 are padding.
         assert!(allowed(0, 0, 1) && !allowed(0, 0, 2) && !allowed(0, 1, 3));
-        // Row 1 is full length: only the radius-1 window applies.
         assert!(allowed(1, 2, 1) && allowed(1, 2, 3) && !allowed(1, 0, 2) && !allowed(1, 3, 1));
     }
 
@@ -1137,7 +1051,6 @@ mod tests {
         let bytes = std::fs::read(fixture_dir().join("config.json")).unwrap();
         let config = Config::parse(&bytes).unwrap();
         assert_eq!(config.embedding_dim(), 24);
-        // Layers 2 and 5 are the wide full-attention ones.
         assert_eq!(config.layer(0).head_dim, 16);
         assert_eq!(config.layer(2).head_dim, 32);
         assert_eq!(config.layer(2).kv_heads, 1);

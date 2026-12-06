@@ -1,11 +1,3 @@
-//! Live check of the native EmbeddingGemma 2 embedder against the REAL
-//! `google/embeddinggemma-2` checkpoint, compared with the reference
-//! implementation (Sentence-Transformers, fp32, CPU; `golden_real.json`).
-//!
-//! Needs the model in the Hugging Face cache (or network): run with
-//! `cargo test --release --test gemma2_live -- --ignored --nocapture`.
-//! `INL_TEST_DEVICE=cpu|metal` picks the device (default cpu).
-
 use inl_text::{DeviceSpec, DtypeSpec, TextEmbedder, TextOptions};
 use serde::Deserialize;
 
@@ -53,8 +45,6 @@ async fn matches_the_sentence_transformers_reference_in_f32() {
     assert_eq!(identity.dimension, 768);
     assert_eq!(identity.dtype, "f32");
 
-    // Every text carries its own task prefix, so no prefix is configured. Two
-    // of them exceed the 512-token sliding radius, and one the 2048 context.
     let batched = model.embed(&golden.texts).await.unwrap();
     for (row, expected) in golden.emb.iter().enumerate() {
         let similarity = cosine(&batched[row], expected);

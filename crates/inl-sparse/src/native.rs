@@ -1,8 +1,3 @@
-//! In-process native sparse encoder: KURE-Sparse-nano (ModernBERT MLM + SPLADE
-//! pooling) on candle. Device/dtype selection, the load slot, batching and the
-//! per-batch deadline come from `inl-core`; the model itself lives in
-//! [`super::modernbert`].
-
 use super::modernbert::{ModernBertConfig, ModernBertMlm, SpladePooling};
 use super::{SparseEngine, SparseVector};
 use async_trait::async_trait;
@@ -20,58 +15,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokenizers::{Tokenizer, TruncationParams};
 
-/// Default model: in-process KURE-Sparse-nano on candle.
 pub const DEFAULT_MODEL_ID: &str = "nlpai-lab/KURE-Sparse-nano";
 
-/// Default context for the sparse encoder, in tokens. The model supports
-/// 8192; chunks are far shorter, and the cap bounds activation memory.
 pub const DEFAULT_MAX_LENGTH: usize = 2048;
 
-/// Default cap on padded tokens (`inputs x longest input`) per forward pass.
-/// Bounds activations and keeps one pass short enough to finish inside the
-/// per-batch deadline on a loaded CPU.
-///
-/// Measured on KURE-Sparse-nano, inputs sorted longest first, Metal and CPU
-/// f32: throughput falls as the budget grows (SciFact on Metal: 17.7 chunks/s
-/// at 512 tokens, 13.7 at 4096, 12.2 at 8192) because the forward pass costs
-/// more per token the larger the batch. 1024 is within 5% of the best value
-/// on every corpus measured and does not shrink batches of short chunks the
-/// way 128-256 does.
 pub const DEFAULT_MAX_BATCH_TOKENS: usize = 1024;
 
-/// The model's query / document markers. The checkpoint was trained with them
-/// as dedicated tokens and masks them out of the pooled output.
 pub const DEFAULT_QUERY_PREFIX: &str = "[Q] ";
 pub const DEFAULT_PASSAGE_PREFIX: &str = "[D] ";
 
-/// Settings for an in-process sparse encoder. Plain options with a `Default`
-/// (the recommended configuration) and builder-style setters; there is no
-/// provider prefix — `id` is a Hugging Face repo id or a local directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparseOptions {
-    /// Hugging Face repo id or a directory laid out like a snapshot.
     pub id: String,
-    /// `auto`, `cpu`, `metal`, or `cuda`. `None` is `auto` (Metal on macOS,
-    /// else CUDA when built with the feature, else the CPU).
     pub device: Option<String>,
-    /// `auto`, `f32`, `f16`, or `bf16`. `None`/`auto` is f32 on every device;
-    /// see [`SparseEncoder::new`] for why.
     pub dtype: Option<String>,
-    /// Context length in tokens.
     pub max_length: usize,
-    /// Inputs per forward pass.
     pub batch_size: usize,
-    /// Cap on padded tokens (`inputs x longest input`) per forward pass.
     pub max_batch_tokens: usize,
-    /// Deadline for one whole encode call.
     pub timeout_seconds: u64,
-    /// Native only: deadline in seconds for one forward pass; at least 900 on CPU.
     pub per_batch_timeout_seconds: Option<u64>,
-    /// Directory for cached native model files (`INL_CACHE_DIR` when unset).
     pub cache_dir: Option<PathBuf>,
-    /// Query marker; `None` adds nothing.
     pub query_prefix: Option<String>,
-    /// Passage marker; `None` adds nothing.
     pub passage_prefix: Option<String>,
 }
 
@@ -150,24 +114,18 @@ impl SparseOptions {
     }
 }
 
-/// Process-wide, like the dense engine: a timed-out forward pass strands its
-/// thread (and the model) until exit, so later calls must fail fast.
 static SPARSE_DEADLINE: BatchDeadline = BatchDeadline::new();
 
-/// Everything resident once the model is loaded.
 struct Loaded {
     model: ModernBertMlm,
     pooling: SpladePooling,
     tokenizer: Tokenizer,
-    /// Id of the pad token the right-padded id tensor is filled with.
     pad_id: u32,
     device: String,
     dtype: DType,
     batch_timeout: Duration,
 }
 
-/// The in-process learned-sparse encoder: `nlpai-lab/KURE-Sparse-nano`
-/// (ModernBERT MLM + SPLADE pooling) on candle.
 pub struct SparseEncoder {
     model_id: String,
     device: DeviceSpec,
@@ -186,8 +144,6 @@ pub struct SparseEncoder {
 }
 
 impl SparseEncoder {
-    /// Build an encoder from `options`. Nothing is loaded yet: the first
-    /// encode (or [`Self::identity`]) brings the weights in.
     pub fn new(options: SparseOptions) -> Result<Self> {
         if options.id.trim().is_empty() {
             return Err(InlError::Config(
@@ -237,11 +193,6 @@ impl SparseEncoder {
                 let (timeout, explicit) = (self.batch_timeout, self.batch_timeout_explicit);
                 tokio::task::spawn_blocking(move || {
                     let device = resolve_device(device)?;
-                    // f32 on every device. Metal f16 measured no faster for this
-                    // model (19.0 vs 18.8 chunks/s) but flips which terms clear the
-                    // SPLADE threshold (query weights off by up to 0.0185, three
-                    // terms dropped), and a sparse index is decided by which terms
-                    // exist. Any other dtype is the caller's explicit choice.
                     let dtype = dtype.map_or(DType::F32, DtypeSpec::to_candle);
                     let source =
                         ModelSource::resolve(&model_id, model_cache_dir(cache_dir.as_deref()))?;
@@ -268,7 +219,6 @@ impl SparseEncoder {
             .await
     }
 
-    /// The sparse space this encoder produces. Loads the model if needed.
     pub async fn identity(&self) -> Result<EngineInfo> {
         let loaded = self.loaded().await?;
         Ok(EngineInfo {
@@ -282,7 +232,6 @@ impl SparseEncoder {
         })
     }
 
-    /// Release the model weights; the next call reloads them.
     pub async fn unload(&self) -> bool {
         self.inner.unload().await
     }
@@ -298,7 +247,6 @@ impl SparseEncoder {
         }
     }
 
-    /// Encode documents: the passage marker is prepended to every input.
     pub async fn encode(&self, texts: &[String]) -> Result<Vec<SparseVector>> {
         let inputs = texts
             .iter()
@@ -307,7 +255,6 @@ impl SparseEncoder {
         self.encode_inputs(inputs).await
     }
 
-    /// Encode one query: the query marker is prepended.
     pub async fn encode_query(&self, text: &str) -> Result<SparseVector> {
         self.encode_inputs(vec![self.prefixed(&self.query_prefix, text)])
             .await?
@@ -316,11 +263,7 @@ impl SparseEncoder {
             .ok_or_else(|| InlError::Inference("empty response".to_string()))
     }
 
-    /// How many of `texts` reach the context limit once the passage marker and
-    /// special tokens are counted.
     pub async fn count_truncated(&self, texts: &[String]) -> Result<usize> {
-        // A chunk can only reach the limit if its UTF-8 byte length does; skip
-        // tokenizing the clearly short ones.
         let candidates: Vec<String> = texts
             .iter()
             .filter(|text| text.len() >= self.max_length)
@@ -332,8 +275,6 @@ impl SparseEncoder {
         let loaded = self.loaded().await?;
         let limit = self.max_length.min(loaded.model.positions());
         let counted = tokio::task::spawn_blocking(move || -> Result<usize> {
-            // The loaded tokenizer already truncates, so a text that hit the
-            // limit comes back exactly `limit` long.
             Ok(tokenize_all(&loaded.tokenizer, &candidates)?
                 .iter()
                 .filter(|ids| ids.len() >= limit)
@@ -352,7 +293,6 @@ impl SparseEncoder {
         }
         SPARSE_DEADLINE.ensure_healthy("native sparse encoding")?;
         let loaded = self.loaded().await?;
-        // Tokenize once, up front: the plan needs real lengths, the forward needs ids.
         let tokenized = {
             let loaded = Arc::clone(&loaded);
             tokio::task::spawn_blocking(move || tokenize_all(&loaded.tokenizer, &inputs))
@@ -362,9 +302,6 @@ impl SparseEncoder {
                 })??
         };
         let lengths: Vec<usize> = tokenized.iter().map(Vec::len).collect();
-        // Longest first, so the chunks of one batch have similar lengths and
-        // padding stays small; `order[position]` is the input that sits at
-        // `position` in the sorted run. Results go back to input order below.
         let order = longest_first(&lengths);
         let mut slots: Vec<Option<Vec<u32>>> = tokenized.into_iter().map(Some).collect();
         let sorted: Vec<Vec<u32>> = order
@@ -421,8 +358,6 @@ fn load_error(what: &str, error: &dyn std::fmt::Display) -> InlError {
     InlError::Inference(format!("native sparse model {what}: {error}"))
 }
 
-/// Read the checkpoint: `config.json`, `modules.json` -> the SPLADE pooling
-/// module's `config.json`, weights, `tokenizer.json`.
 fn load_model(
     source: &ModelSource,
     device: &Device,
@@ -469,8 +404,6 @@ fn load_model(
     })
 }
 
-/// The SPLADE pooling module is the entry of `modules.json` whose `type`
-/// names a SPLADE pooling class; its config sits in that entry's `path`.
 fn load_pooling(source: &ModelSource) -> Result<SpladePooling> {
     let modules: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(source.fetch("modules.json")?)?)
@@ -497,7 +430,6 @@ fn load_pooling(source: &ModelSource) -> Result<SpladePooling> {
         .map_err(|error| load_error("SPLADE pooling config is invalid", &error))
 }
 
-/// Token ids of every input (special tokens added, cut at the context).
 fn tokenize_all(tokenizer: &Tokenizer, inputs: &[String]) -> Result<Vec<Vec<u32>>> {
     inputs
         .iter()
@@ -512,7 +444,6 @@ fn tokenize_all(tokenizer: &Tokenizer, inputs: &[String]) -> Result<Vec<Vec<u32>
         .collect()
 }
 
-/// Right-pad `rows`, run the model and turn each dense row into a sparse vector.
 fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>]) -> Result<Vec<SparseVector>> {
     let seq = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
     let mut flat = Vec::with_capacity(rows.len() * seq);
@@ -543,17 +474,12 @@ fn encode_batch(loaded: &Loaded, rows: &[Vec<u32>]) -> Result<Vec<SparseVector>>
         .collect()
 }
 
-/// Input indices ordered by token length, longest first; equal lengths keep
-/// their input order, so the result is deterministic.
 pub fn longest_first(lengths: &[usize]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..lengths.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(lengths[index]));
     order
 }
 
-/// Split inputs (by token length, in order) into consecutive batches of at
-/// most `batch_size` inputs and `max_batch_tokens` padded tokens
-/// (`inputs x longest`). A single input always forms a batch on its own.
 pub fn plan_batches(
     lengths: &[usize],
     batch_size: usize,
@@ -589,7 +515,6 @@ impl SparseEngine for SparseEncoder {
 
     async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
         let loaded = self.loaded().await?;
-        // Count without the context cut, so the server can tell an over-long input.
         let texts = texts.to_vec();
         tokio::task::spawn_blocking(move || -> Result<Vec<usize>> {
             let mut counter = loaded.tokenizer.clone();
@@ -670,7 +595,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn encodes_text_end_to_end_like_the_huggingface_reference() {
-        // Real tokenizer + [D]/[Q] prefixes + model + pooling, from raw strings.
         for case in golden().cases.iter().filter(|c| c.max_length == 64) {
             let encoder = SparseEncoder::new(tiny_options()).unwrap();
             let got = if case.kind == "document" {
@@ -738,8 +662,6 @@ pub(crate) mod tests {
         for (index, (got, want)) in got.iter().zip(&case.batched).enumerate() {
             assert_close(got, want, &format!("truncated text {index}"));
         }
-        // Only the 40-word text (index 1) exceeds 12 tokens once "[D] " and the
-        // special tokens are counted; the 3-word text must not be reported.
         assert_eq!(encoder.count_truncated(&case.texts).await.unwrap(), 1);
         assert_eq!(encoder.count_truncated(&case.texts[..1]).await.unwrap(), 0);
     }
@@ -763,14 +685,11 @@ pub(crate) mod tests {
         assert!(encoder.is_loaded());
         assert!(encoder.unload().await);
         assert!(!encoder.is_loaded());
-        // Reloads on demand.
         assert!(!encoder.encode_query("w1").await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_missing_model_is_a_clear_error_not_a_panic() {
-        // An existing, empty directory: the resolver treats it as a local
-        // snapshot and the missing config.json is a clear error, no network.
         let empty = tempfile::tempdir().unwrap();
         let options = SparseOptions {
             id: empty.path().display().to_string(),
@@ -830,7 +749,6 @@ pub(crate) mod tests {
         }
         assert_eq!(next, lengths.len());
         assert!(plan_batches(&[], 4, 100).is_empty());
-        // A lone over-budget input still gets a batch of its own.
         assert_eq!(plan_batches(&[500], 4, 100), vec![0..1]);
     }
 
@@ -842,8 +760,6 @@ pub(crate) mod tests {
 
     #[test]
     fn sorting_before_batching_cuts_padding() {
-        // Short and long inputs alternate: in input order every batch pads its
-        // short members up to a long one.
         let lengths: Vec<usize> = (0..64).map(|i| if i % 2 == 0 { 20 } else { 400 }).collect();
         let padded = |lengths: &[usize]| -> usize {
             plan_batches(lengths, 64, 2048)
@@ -861,8 +777,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn results_follow_input_order_when_batches_are_sorted_by_length() {
-        // The golden texts differ in length, so sorting moves them; every vector
-        // must still land on the text it came from.
         let case = golden()
             .cases
             .into_iter()

@@ -1,11 +1,3 @@
-//! Live checks of the Apple Neural Engine multimodal embedder (EmbeddingGemma 2,
-//! text + image) against the fp32 Hugging Face references of `inl-vision`
-//! (`inl-vision/tests/fixtures/embeddinggemma2/golden_vision.json`).
-//!
-//! Each test downloads the pinned package (text and vision halves), compiles it
-//! for the Neural Engine on first use (minutes) and runs the package self-test
-//! of every function it loads; run with
-//! `cargo test --release -p inl-ane --test ane_multimodal_live -- --ignored --nocapture`.
 #![cfg(target_os = "macos")]
 
 use inl_ane::{AneMultimodalEmbedder, AneMultimodalOptions};
@@ -117,9 +109,6 @@ fn embedder() -> AneMultimodalEmbedder {
     AneMultimodalEmbedder::new(AneMultimodalOptions::default()).unwrap()
 }
 
-/// The lowest cosine to the fp32 reference this suite accepts. The package
-/// reports >= 0.99992 for images alone; the margin covers the host
-/// preprocessing (shared with the Metal engine) and a different macOS build.
 const MIN_COSINE: f32 = 0.999;
 
 #[tokio::test]
@@ -200,8 +189,6 @@ async fn a_text_query_matches_the_fp32_reference_and_finds_its_image() {
     let cos = cosine(&vectors[0], &golden.query.embedding);
     eprintln!("query: cosine {cos:.6}");
     assert!(cos >= MIN_COSINE, "cosine {cos}");
-    // Same space: the query "a blue box on a gradient" is nearer the image the
-    // reference says it is nearer (compare the two ranks to the reference's).
     let ours = cosine(&vectors[0], &vectors[1]) - cosine(&vectors[0], &vectors[2]);
     let reference = cosine(&golden.query.embedding, &golden.images[0].embedding)
         - cosine(&golden.query.embedding, &golden.images[1].embedding);
@@ -275,8 +262,6 @@ async fn matryoshka_truncation_keeps_a_unit_vector_of_the_first_values() {
 #[ignore = "downloads the package and compiles it for the Neural Engine"]
 async fn audio_and_malformed_inputs_are_refused_not_guessed() {
     let model = embedder();
-    // Load first: a refusal must come from the input, not from a package that
-    // failed to load (every call would then be an error and prove nothing).
     model.load().await.unwrap();
     let refused = |input: MultimodalInput, needle: &'static str| {
         let model = &model;
@@ -292,7 +277,6 @@ async fn audio_and_malformed_inputs_are_refused_not_guessed() {
         bytes: vec![0, 1, 2],
         mime: None,
     };
-    // Undecodable video bytes are the input's fault and say so.
     if ffmpeg_available() {
         refused(
             MultimodalInput {
@@ -311,8 +295,6 @@ async fn audio_and_malformed_inputs_are_refused_not_guessed() {
         "audio",
     )
     .await;
-    // A placeholder with no image, an image with no placeholder, undecodable
-    // bytes and an empty input each fail with their own message.
     refused(text_only("a <|image|> b"), "placeholder").await;
     refused(
         MultimodalInput {
@@ -381,8 +363,6 @@ async fn unloading_and_reloading_gives_the_same_vector() {
     assert!(cosine(&first, &second) >= 0.99999);
 }
 
-/// The Metal f32 engine, with the case's frame rate and per-frame budget: the
-/// reference the Neural Engine is compared with on the very same decoded frames.
 fn metal_video_engine(case: &VideoCase) -> inl_vision::MultimodalEmbedder {
     inl_vision::MultimodalEmbedder::new(
         inl_vision::MultimodalOptions::default()
@@ -393,13 +373,6 @@ fn metal_video_engine(case: &VideoCase) -> inl_vision::MultimodalEmbedder {
     )
 }
 
-/// A video is decoded by `ffmpeg`, and a build's colour conversion can differ
-/// from the one that made the golden (this machine's ffmpeg 9.1 gets 0.9958
-/// from the Metal engine too, on a repo test that passes elsewhere). So the
-/// Neural Engine is held to two bars: always, the Metal engine on the same
-/// decoded frames (no decoder in the difference); and the fp32 golden, whenever
-/// the Metal engine itself reproduces it, which proves the decoder is not the
-/// cause. Neither bar is lowered.
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs ffmpeg and Metal"]
 async fn a_video_matches_the_metal_engine_and_the_fp32_reference_for_every_golden_case() {
@@ -409,7 +382,6 @@ async fn a_video_matches_the_metal_engine_and_the_fp32_reference_for_every_golde
     }
     let mut checked_against_golden = 0;
     for case in video_golden().cases {
-        // Each case names its own frame rate and per-frame token budget.
         let model = AneMultimodalEmbedder::new(AneMultimodalOptions {
             video_fps: case.fps,
             max_video_soft_tokens: case.max_soft_tokens,
@@ -530,9 +502,6 @@ fn audio_golden() -> AudioGolden {
         .expect("golden_audio.json parses")
 }
 
-/// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
-/// `scripts/ane/build_embeddinggemma2_audio.py`), else the one pinned for the model, which is
-/// fetched from the Hub.
 fn audio_package() -> Option<String> {
     std::env::var("INL_TEST_AUDIO_PACKAGE").ok()
 }
@@ -559,7 +528,6 @@ fn audio_only(media: MediaBytes) -> MultimodalInput {
     }
 }
 
-/// `ffmpeg` with arguments; the bytes of its output file, or `None` when it cannot encode.
 fn ffmpeg_make(args: &[&str], extension: &str) -> Option<MediaBytes> {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join(format!("out.{extension}"));
@@ -630,15 +598,6 @@ async fn audio_inside_a_text_matches_the_fp32_reference() {
     assert!(cos >= MIN_COSINE, "cosine {cos}");
 }
 
-/// Compressed formats and a clip past the 30 s cap, against the Metal engine on the very same decoded samples (the
-/// golden is a WAV, so it says nothing of a codec).
-///
-/// Two bars, both set from measurements rather than to pass. The fp16 audio graph is within 0.9998 of the fp32
-/// model on broadband signals (30 s of pink noise over ten seeds: 0.99992 at worst, 0.99997 median; a 128 kbit/s mp3
-/// of the fixture 0.99999) and within 0.999 on a pure tone, its worst case: a 440 Hz sine scores 0.99975 and a
-/// 200 to 4000 Hz chirp 0.99943, because the frames of a tone are alike and the mean pooling has no variety to
-/// average the rounding over. 0.999 is also the bar of the golden checks and of the package's own self-test. (An
-/// earlier 0.9999 bar for noise sat on the edge of that spread: an unseeded clip scored 0.99989 against Metal.)
 #[tokio::test]
 #[ignore = "downloads the package and compiles it for the Neural Engine; needs an audio package, ffmpeg and Metal"]
 async fn an_mp3_and_a_clip_past_the_cap_match_the_metal_engine_on_the_same_samples() {

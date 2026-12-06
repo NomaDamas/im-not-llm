@@ -1,11 +1,3 @@
-//! `inl serve --multimodal --device ane`, end to end: the real `inl` binary
-//! serving EmbeddingGemma 2 text and images from the Apple Neural Engine,
-//! checked over HTTP against the fp32 Hugging Face references of `inl-vision`
-//! (`inl-vision/tests/fixtures/embeddinggemma2/golden_vision.json`).
-//!
-//! The first start downloads the package and compiles it for the Neural
-//! Engine (minutes); run with
-//! `cargo test --release -p inl-server --test ane_multimodal_serve_live -- --ignored --nocapture --test-threads=1`.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 use base64::Engine as _;
@@ -69,14 +61,10 @@ fn audio_golden() -> AudioGolden {
     serde_json::from_slice(&std::fs::read(fixtures().join("golden_audio.json")).unwrap()).unwrap()
 }
 
-/// The audio package under test: the directory `INL_TEST_AUDIO_PACKAGE` names (built with
-/// `scripts/ane/build_embeddinggemma2_audio.py`), else the pinned Hub one.
 fn audio_package() -> Option<String> {
     std::env::var("INL_TEST_AUDIO_PACKAGE").ok()
 }
 
-/// The flags that point the server at `INL_TEST_AUDIO_PACKAGE`, none when the package pinned for
-/// the model (fetched from the Hub) is the one under test.
 fn audio_args() -> Vec<String> {
     audio_package()
         .map(|package| vec!["--audio-package".to_string(), package])
@@ -124,8 +112,6 @@ impl Drop for Server {
     }
 }
 
-/// Start `inl serve --multimodal --device ane` and wait until it answers
-/// `/health` with status ok (the first start compiles the package).
 async fn start(extra: &[&str]) -> Server {
     let state = tempfile::tempdir().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_inl"))
@@ -245,7 +231,6 @@ async fn images_text_and_both_over_http_match_the_fp32_reference() {
     let golden = golden();
     let server = start(&[]).await;
 
-    // OpenAI protocol: one input per item, an image item is an image input.
     let (status, body) = server
         .post(
             "/v1/embeddings",
@@ -269,7 +254,6 @@ async fn images_text_and_both_over_http_match_the_fp32_reference() {
         assert!(cos >= MIN_COSINE, "cosine {cos}");
     }
 
-    // The multimodal route: text with an image placeholder and its image.
     let (status, body) = server
         .post(
             "/embed_multimodal",
@@ -289,7 +273,6 @@ async fn images_text_and_both_over_http_match_the_fp32_reference() {
 #[ignore = "runs the real server on the Neural Engine: downloads and compiles the package"]
 async fn audio_bad_video_and_bad_images_are_refused_with_a_message_and_the_server_stays_up() {
     let server = start(&[]).await;
-    // Undecodable audio and video are the client's error and say so.
     for (kind, needle) in [("audio", "ffmpeg"), ("video", "ffprobe")] {
         let (status, body) = server
             .post(
@@ -310,7 +293,6 @@ async fn audio_bad_video_and_bad_images_are_refused_with_a_message_and_the_serve
         )
         .await;
     assert!((400..500).contains(&status), "{status} {body}");
-    // Still serving.
     let (status, body) = server
         .post("/v1/embeddings", json!({"input": "still up?"}))
         .await;
@@ -347,7 +329,6 @@ async fn audio_is_refused_by_name_when_its_tower_is_left_out() {
             json!({"input": [{"type": "audio", "data": base64::engine::general_purpose::STANDARD.encode(b"x")}]}),
         )
         .await;
-    // OpenAI /v1/embeddings maps invalid inputs to 400; /embed_multimodal returns 422.
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("audio"), "{body}");
     let (status, body) = server
@@ -360,14 +341,9 @@ async fn audio_is_refused_by_name_when_its_tower_is_left_out() {
     assert!(body.to_string().contains("audio"), "{body}");
 }
 
-/// Same two bars as the library suite: the Metal engine on the same decoded
-/// frames always, and the fp32 golden whenever Metal reproduces it (this
-/// machine's ffmpeg decodes the clip differently from the reference, so
-/// Metal itself gets 0.9958 on it).
 #[tokio::test]
 #[ignore = "runs the real server on the Neural Engine: downloads and compiles the package; needs ffmpeg and Metal"]
 async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
-    // The default frame rate and budget: the golden cases that use them.
     let cases: Vec<VideoCase> = video_golden()
         .cases
         .into_iter()
@@ -383,7 +359,6 @@ async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
     for case in cases {
         let bytes = std::fs::read(fixtures().join(&case.video)).unwrap();
         let (status, body) = match &case.text {
-            // Video only: an OpenAI item.
             None => {
                 server
                     .post(
@@ -392,7 +367,6 @@ async fn a_video_over_http_matches_the_metal_engine_and_the_fp32_reference() {
                     )
                     .await
             }
-            // Text with a video in it: the multimodal route.
             Some(text) => {
                 server
                     .post(
@@ -466,7 +440,6 @@ async fn audio_over_http_matches_the_fp32_reference_and_health_lists_the_tower()
     let cos = cosine(&vectors(&body)[0], &golden.interleaved_embedding);
     eprintln!("/embed_multimodal text + audio: cosine {cos:.6}");
     assert!(cos >= MIN_COSINE, "cosine {cos}");
-    // A clip that is not audio is the client's error, and the server stays up.
     let (status, body) = server
         .post(
             "/v1/embeddings",

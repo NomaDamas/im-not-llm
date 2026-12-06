@@ -1,7 +1,3 @@
-//! The token embedding table, looked up on the host: the graphs start at
-//! `inputs_embeds`, so a package ships the table as raw little-endian bf16
-//! rows (`embeddings.bf16`) and this maps it instead of loading it.
-
 use half::{bf16, f16};
 use inl_core::{InlError, Result};
 use memmap2::Mmap;
@@ -16,7 +12,6 @@ pub(crate) struct TokenTable {
 }
 
 impl TokenTable {
-    /// `scale` multiplies each row before the fp16 cast.
     pub(crate) fn open(path: &Path, hidden: usize, scale: f32) -> Result<Self> {
         let file = File::open(path)?;
         // SAFETY: the package files are read-only in the cache and not
@@ -43,7 +38,6 @@ impl TokenTable {
         self.hidden
     }
 
-    /// Write the rows of `ids` back to back into `out` (fp16).
     pub(crate) fn gather(&self, ids: &[u32], out: &mut [f16]) -> Result<()> {
         debug_assert!(out.len() >= ids.len() * self.hidden);
         for (&id, target) in ids.iter().zip(out.chunks_exact_mut(self.hidden)) {

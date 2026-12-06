@@ -1,11 +1,3 @@
-//! Live checks of the native sparse encoder against the REAL
-//! `nlpai-lab/KURE-Sparse-nano` checkpoint, compared with the reference
-//! implementation (Sentence-Transformers, fp32, CPU; `st_f32_golden.json`).
-//!
-//! Needs the model in the Hugging Face cache (or network): run with
-//! `cargo test --release --test sparse_live -- --ignored --nocapture`.
-//! `INL_TEST_DEVICE=cpu|metal|cuda|auto` picks the device (default cpu).
-
 use inl_sparse::{SparseEncoder, SparseOptions, SparseVector};
 use serde::Deserialize;
 
@@ -37,8 +29,6 @@ fn options() -> SparseOptions {
     }
 }
 
-/// Largest absolute weight difference over the union of terms, and the number
-/// of terms present in only one of the two vectors.
 fn compare(ours: &SparseVector, theirs: &Raw) -> (f32, usize) {
     let mut max_diff = 0f32;
     let mut mismatched = 0;
@@ -87,7 +77,6 @@ async fn native_encoder_matches_sentence_transformers_on_the_real_model() {
     let query = encoder.encode_query(&golden.query).await.unwrap();
     let docs = encoder.encode(&golden.docs).await.unwrap();
 
-    // The model-card scores (dot product), and the reference's own.
     let reference_scores: Vec<f32> = golden
         .d
         .iter()
@@ -114,7 +103,6 @@ async fn native_encoder_matches_sentence_transformers_on_the_real_model() {
             "score {index}: {a} vs {b}"
         );
     }
-    // Ranking is what retrieval consumes.
     assert!(
         our_scores[0] > our_scores[1] && our_scores[1] > our_scores[2],
         "{our_scores:?}"
@@ -139,7 +127,6 @@ async fn batching_and_long_inputs_do_not_change_real_model_vectors() {
         }
         out
     };
-    // Same docs batched together with a long filler that forces padding.
     let filler = "한국어 검색 모델은 긴 문서도 처리해야 한다. ".repeat(120);
     let mut inputs = vec![filler.clone()];
     inputs.extend(golden.docs.clone());
@@ -200,8 +187,6 @@ async fn half_precision_on_the_default_device_keeps_scores_and_ranking() {
 async fn throughput_by_device_and_dtype() {
     let device = std::env::var("INL_TEST_DEVICE").unwrap_or_else(|_| "cpu".into());
     let unit = "세종대왕은 1443년에 훈민정음을 창제하고 1446년에 이를 반포하였다. 김치는 배추나 무를 소금에 절인 뒤 고춧가루와 젓갈을 넣어 발효시킨 음식이다. ";
-    // Chunks of ~900 chars, the size MinSync's recursive chunker emits: 128 on
-    // an accelerator, 16 on the CPU, which a shared host runs at ~0.1 chunk/s.
     let count = if device == "cpu" { 16 } else { 128 };
     let chunks: Vec<String> = (0..count)
         .map(|i| format!("{i} {}", unit.repeat(5 + i % 3)))
@@ -225,7 +210,6 @@ async fn throughput_by_device_and_dtype() {
             println!("{device}/{dtype}: unavailable");
             continue;
         }
-        // A dtype the device has no kernels for (bf16 before sm_80) fails here.
         if let Err(error) = encoder.encode(&chunks[..4]).await {
             println!("{device}/{dtype}: unavailable ({error})");
             continue;
@@ -242,10 +226,6 @@ async fn throughput_by_device_and_dtype() {
     }
 }
 
-/// Half precision on the accelerator against the fp32 Sentence-Transformers
-/// vectors, term by term: how many terms the dtype adds or drops, and the
-/// largest weight difference. A sparse index is decided by which terms exist,
-/// so this is what the f32 default of the encoder protects.
 #[tokio::test]
 #[ignore = "live: loads the real checkpoint on INL_TEST_DEVICE (default cpu)"]
 async fn half_precision_term_sets_against_the_reference() {

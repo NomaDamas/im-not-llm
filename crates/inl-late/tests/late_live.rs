@@ -1,12 +1,3 @@
-//! Live check of the native late-interaction encoder against the REAL
-//! `perplexity-ai/pplx-embed-v2-late-0.6b` checkpoint, compared with the
-//! reference (Sentence-Transformers `MultiVectorEncoder`, fp32, CPU;
-//! `scripts/gen_late_golden.py`).
-//!
-//! Needs the model in the Hugging Face cache (or network): run with
-//! `cargo test --release -p inl-late --test late_live -- --ignored --nocapture`.
-//! `INL_TEST_DEVICE=cpu|metal|cuda|auto` picks the device (default cpu).
-
 use inl_late::{LateEncoder, LateOptions, MultiVector, Task};
 use serde::Deserialize;
 
@@ -17,8 +8,6 @@ struct Case {
     vectors: MultiVector,
 }
 
-/// fp32 against fp32 through the full tower; a wrong mask, rope or recurrence
-/// moves single components by 1e-1 or more.
 const TOLERANCE: f32 = 2e-3;
 
 fn golden() -> Vec<Case> {
@@ -65,7 +54,6 @@ async fn native_encoder_matches_sentence_transformers_on_the_real_model() {
     for batch_size in [1, 8] {
         let encoder = encoder(batch_size);
         for name in ["query", "document"] {
-            // Exercise an actual eight-input forward, not just a limit of eight.
             let group: Vec<&Case> = cases
                 .iter()
                 .filter(|case| case.task == name)

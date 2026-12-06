@@ -1,5 +1,3 @@
-//! Shared helpers for the EmbeddingGemma 2 golden tests.
-
 #![allow(dead_code)]
 
 use base64::Engine;
@@ -14,7 +12,6 @@ pub struct Stage {
 }
 
 impl Stage {
-    /// The stored rows as `[len(rows), cols]` f32, in the same order as `rows`.
     pub fn to_rows(&self) -> Vec<Vec<f32>> {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(&self.data_b64)
@@ -66,7 +63,6 @@ pub struct Golden {
     pub query: QueryGolden,
 }
 
-/// One reference video embedding; see `scripts/gen_video_golden.py`.
 #[derive(Deserialize, Clone)]
 pub struct VideoCase {
     pub name: String,
@@ -74,7 +70,6 @@ pub struct VideoCase {
     pub text: Option<String>,
     pub fps: f64,
     pub max_soft_tokens: usize,
-    /// Frames the reference sampler kept.
     pub frames: usize,
     pub embedding: Vec<f32>,
 }
@@ -112,8 +107,6 @@ pub fn audio_golden() -> AudioGolden {
         .expect("golden_audio.json parses")
 }
 
-/// Largest absolute difference, smallest row cosine and largest reference
-/// magnitude of `actual` (all rows) against the sampled reference rows.
 pub fn compare_rows(actual: &[Vec<f32>], expected: &Stage) -> (f32, f32, f32) {
     let reference = expected.to_rows();
     let (mut worst, mut worst_cosine, mut magnitude) = (0.0f32, 1.0f32, 0.0f32);
