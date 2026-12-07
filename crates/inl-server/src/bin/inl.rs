@@ -261,7 +261,8 @@ async fn serve(args: ServeArgs) -> Result<ExitCode> {
     let kind = args.kind()?;
     let engine_args = args.engine_args();
     let instance = engine_args.instance_key(kind)?;
-    let (query_prefix, passage_prefix) = engines::default_prefixes(kind);
+    let model = engine_args.model_or_default(kind);
+    let (query_prefix, passage_prefix) = engines::default_prefixes(kind, &model);
     let options = ServeOptions {
         host,
         port: args.port,
