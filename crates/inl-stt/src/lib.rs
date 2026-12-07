@@ -9,7 +9,10 @@ pub use inl_core::{
     EngineInfo, InlError, Modality, Result, TranscribeEngine, TranscribeOutput, TranscribeRequest,
     TranscribeSegment,
 };
-pub use native::{SttOptions, WhisperTranscriber, DEFAULT_STT_MODEL};
+pub use native::{
+    SttOptions, WhisperTranscriber, DEFAULT_STT_MODEL, WHISPER_BASE_MODEL, WHISPER_SMALL_MODEL,
+    WHISPER_TINY_MODEL,
+};
 #[cfg(feature = "ort")]
 pub use ort_backend::{
     OrtSttDevice, OrtSttOptions, OrtSttPlan, OrtSttPrecision, OrtSttProvider,

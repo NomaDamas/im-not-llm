@@ -11,7 +11,7 @@ async fn whisper_base_loads_and_handles_silence_and_tone() {
         .unwrap_or(DeviceSpec::Auto);
     let engine = WhisperTranscriber::new(SttOptions::default().with_device(device)).unwrap();
     let info = engine.load().await.unwrap();
-    assert_eq!(info.model_id, "openai/whisper-base");
+    assert_eq!(info.model_id, inl_stt::DEFAULT_STT_MODEL);
     assert_eq!(info.dimension, 0);
 
     let silence = encode_wav_pcm16(&vec![0.0f32; 16_000], 16_000);

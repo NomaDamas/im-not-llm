@@ -1,10 +1,10 @@
 use crate::config::WhisperConfig;
-use candle_core::{DType, Device, Result, Tensor};
+use candle_core::{DType, Device, Result, Tensor, D};
 use candle_nn::{
-    conv1d, embedding, linear, linear_no_bias, Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear,
-    Module, VarBuilder,
+    conv1d, embedding, linear, Conv1d, Conv1dConfig, Embedding, LayerNorm, Linear, Module,
+    VarBuilder,
 };
-use inl_core::attention::{AttentionBackend, AttentionRequest};
+use inl_core::attention::{AttentionBackend, AttentionRequest, QUERY_TILE};
 use inl_core::Result as InlResult;
 
 struct StableLayerNorm {
@@ -37,60 +37,86 @@ impl StableLayerNorm {
     }
 }
 
-struct MultiHeadAttention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    out_proj: Linear,
-    heads: usize,
-    head_dim: usize,
-    scale: f32,
-    use_metal_sdpa: bool,
-}
-
-impl MultiHeadAttention {
-    fn new(d_model: usize, heads: usize, use_metal_sdpa: bool, vb: VarBuilder) -> Result<Self> {
-        let head_dim = d_model / heads;
-        Ok(Self {
-            q_proj: linear(d_model, d_model, vb.pp("q_proj"))?,
-            k_proj: linear_no_bias(d_model, d_model, vb.pp("k_proj"))?,
-            v_proj: linear(d_model, d_model, vb.pp("v_proj"))?,
-            out_proj: linear(d_model, d_model, vb.pp("out_proj"))?,
-            heads,
-            head_dim,
-            scale: (head_dim as f32).powf(-0.5),
-            use_metal_sdpa,
-        })
-    }
-
-    fn split_heads(&self, xs: &Tensor) -> Result<Tensor> {
-        let (batch, seq, _) = xs.dims3()?;
-        xs.reshape((batch, seq, self.heads, self.head_dim))?
+fn split_heads(xs: &Tensor, heads: usize, head_dim: usize) -> Result<Tensor> {
+    let (batch, seq, _) = xs.dims3()?;
+    if batch == 1 && seq == 1 {
+        xs.reshape((1, heads, 1, head_dim))
+    } else {
+        xs.reshape((batch, seq, heads, head_dim))?
             .transpose(1, 2)?
             .contiguous()
     }
+}
 
-    fn project_kv(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
-        let k = self.split_heads(&self.k_proj.forward(xs)?)?;
-        let v = self.split_heads(&self.v_proj.forward(xs)?)?;
-        Ok((k, v))
+fn merge_heads(out: &Tensor, batch: usize, q_len: usize, d_model: usize) -> Result<Tensor> {
+    if batch == 1 && q_len == 1 {
+        out.reshape((1, 1, d_model))
+    } else {
+        out.transpose(1, 2)?
+            .contiguous()?
+            .reshape((batch, q_len, d_model))
     }
+}
 
-    fn attend(&self, q: &Tensor, k: &Tensor, v: &Tensor, causal: bool) -> Result<Tensor> {
-        let (batch, heads, q_len, _) = q.dims4()?;
-        let k_len = k.dim(2)?;
-        let out = if self.use_metal_sdpa {
+fn attend_with_backend(
+    backend: AttentionBackend,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    causal: bool,
+) -> Result<Tensor> {
+    let (batch, heads, q_len, _) = q.dims4()?;
+    let k_len = k.dim(2)?;
+    match backend {
+        AttentionBackend::MetalSdpa => {
             if causal && q_len > 1 && q_len < k_len {
                 let mask = causal_mask(q_len, k_len, q.device(), q.dtype())?
                     .expand((batch, heads, q_len, k_len))?;
-                candle_nn::ops::sdpa(q, k, v, Some(&mask), false, self.scale, 1.0)?
+                candle_nn::ops::sdpa(q, k, v, Some(&mask), false, scale, 1.0)
             } else {
                 let do_causal = causal && q_len > 1;
-                candle_nn::ops::sdpa(q, k, v, None, do_causal, self.scale, 1.0)?
+                candle_nn::ops::sdpa(q, k, v, None, do_causal, scale, 1.0)
             }
-        } else {
+        }
+        AttentionBackend::CpuFlash if q_len > 1 => {
+            let q_seq = q.transpose(1, 2)?.contiguous()?;
+            let k_seq = k.transpose(1, 2)?.contiguous()?;
+            let v_seq = v.transpose(1, 2)?.contiguous()?;
+            let mask = if causal {
+                candle_nn::attention::AttnMask::causal_with_offset(k_len.saturating_sub(q_len))
+            } else {
+                candle_nn::attention::AttnMask::None
+            };
+            candle_nn::attention::flash_attn::<f32>(&q_seq, &k_seq, &v_seq, scale, mask, None, None)
+        }
+        AttentionBackend::Tiled if q_len > QUERY_TILE => {
+            let kt = k.transpose(2, 3)?.contiguous()?;
+            let q_scaled = (q * f64::from(scale))?;
+            let past = k_len.saturating_sub(q_len);
+            let mut blocks = Vec::with_capacity(q_len.div_ceil(QUERY_TILE));
+            let mut start = 0;
+            while start < q_len {
+                let rows = QUERY_TILE.min(q_len - start);
+                let mut scores = q_scaled.narrow(2, start, rows)?.matmul(&kt)?;
+                if causal {
+                    let mask = causal_mask_slice(rows, k_len, past + start, q.device(), q.dtype())?;
+                    scores = scores.broadcast_add(&mask)?;
+                }
+                let probs = candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?
+                    .to_dtype(q.dtype())?;
+                blocks.push(probs.matmul(v)?);
+                start += rows;
+            }
+            if blocks.len() == 1 {
+                Ok(blocks.swap_remove(0))
+            } else {
+                Tensor::cat(&blocks, 2)
+            }
+        }
+        _ => {
             let kt = k.transpose(2, 3)?;
-            let scores = (q.matmul(&kt)? * f64::from(self.scale))?;
+            let scores = (q.matmul(&kt)? * f64::from(scale))?;
             let scores = if causal && q_len > 1 {
                 let mask = causal_mask(q_len, k_len, q.device(), q.dtype())?;
                 scores.broadcast_add(&mask)?
@@ -99,24 +125,64 @@ impl MultiHeadAttention {
             };
             let probs = candle_nn::ops::softmax_last_dim(&scores.to_dtype(DType::F32)?)?
                 .to_dtype(q.dtype())?;
-            probs.matmul(v)?
-        };
-        let merged = out.transpose(1, 2)?.contiguous()?.reshape((
-            batch,
-            q_len,
-            self.heads * self.head_dim,
-        ))?;
-        self.out_proj.forward(&merged)
+            probs.matmul(v)
+        }
+    }
+}
+
+struct FusedSelfAttention {
+    qkv_proj: Linear,
+    out_proj: Linear,
+    d_model: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    backend: AttentionBackend,
+}
+
+impl FusedSelfAttention {
+    fn new(d_model: usize, heads: usize, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
+        let head_dim = d_model / heads;
+        let q_w = vb.pp("q_proj").get((d_model, d_model), "weight")?;
+        let q_b = vb.pp("q_proj").get(d_model, "bias")?;
+        let k_w = vb.pp("k_proj").get((d_model, d_model), "weight")?;
+        let k_b = Tensor::zeros(d_model, q_b.dtype(), q_b.device())?;
+        let v_w = vb.pp("v_proj").get((d_model, d_model), "weight")?;
+        let v_b = vb.pp("v_proj").get(d_model, "bias")?;
+        let qkv_w = Tensor::cat(&[&q_w, &k_w, &v_w], 0)?;
+        let qkv_b = Tensor::cat(&[&q_b, &k_b, &v_b], 0)?;
+        let qkv_proj = Linear::new(qkv_w, Some(qkv_b));
+        let out_proj = linear(d_model, d_model, vb.pp("out_proj"))?;
+        Ok(Self {
+            qkv_proj,
+            out_proj,
+            d_model,
+            heads,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+            backend,
+        })
     }
 
-    fn forward_self(
+    fn forward(
         &self,
         xs: &Tensor,
         kv_cache: Option<&mut Option<(Tensor, Tensor)>>,
         causal: bool,
     ) -> Result<Tensor> {
-        let q = self.split_heads(&self.q_proj.forward(xs)?)?;
-        let (mut k, mut v) = self.project_kv(xs)?;
+        let (batch, seq, _) = xs.dims3()?;
+        let qkv = self.qkv_proj.forward(xs)?;
+        let q = split_heads(&qkv.narrow(2, 0, self.d_model)?, self.heads, self.head_dim)?;
+        let mut k = split_heads(
+            &qkv.narrow(2, self.d_model, self.d_model)?,
+            self.heads,
+            self.head_dim,
+        )?;
+        let mut v = split_heads(
+            &qkv.narrow(2, 2 * self.d_model, self.d_model)?,
+            self.heads,
+            self.head_dim,
+        )?;
         if let Some(cache) = kv_cache {
             if let Some((prev_k, prev_v)) = cache.as_ref() {
                 k = Tensor::cat(&[prev_k, &k], 2)?;
@@ -124,20 +190,82 @@ impl MultiHeadAttention {
             }
             *cache = Some((k.clone(), v.clone()));
         }
-        self.attend(&q, &k, &v, causal)
+        let out = attend_with_backend(self.backend, &q, &k, &v, self.scale, causal)?;
+        let merged = merge_heads(&out, batch, seq, self.d_model)?;
+        self.out_proj.forward(&merged)
+    }
+}
+
+struct FusedCrossAttention {
+    q_proj: Linear,
+    kv_proj: Linear,
+    out_proj: Linear,
+    d_model: usize,
+    heads: usize,
+    head_dim: usize,
+    scale: f32,
+    backend: AttentionBackend,
+}
+
+impl FusedCrossAttention {
+    fn new(d_model: usize, heads: usize, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
+        let head_dim = d_model / heads;
+        let q_proj = linear(d_model, d_model, vb.pp("q_proj"))?;
+        let k_w = vb.pp("k_proj").get((d_model, d_model), "weight")?;
+        let v_w = vb.pp("v_proj").get((d_model, d_model), "weight")?;
+        let v_b = vb.pp("v_proj").get(d_model, "bias")?;
+        let k_b = Tensor::zeros(d_model, v_b.dtype(), v_b.device())?;
+        let kv_w = Tensor::cat(&[&k_w, &v_w], 0)?;
+        let kv_b = Tensor::cat(&[&k_b, &v_b], 0)?;
+        let kv_proj = Linear::new(kv_w, Some(kv_b));
+        let out_proj = linear(d_model, d_model, vb.pp("out_proj"))?;
+        Ok(Self {
+            q_proj,
+            kv_proj,
+            out_proj,
+            d_model,
+            heads,
+            head_dim,
+            scale: (head_dim as f32).powf(-0.5),
+            backend,
+        })
     }
 
-    fn forward_cross(&self, xs: &Tensor, cross_kv: &(Tensor, Tensor)) -> Result<Tensor> {
-        let q = self.split_heads(&self.q_proj.forward(xs)?)?;
-        self.attend(&q, &cross_kv.0, &cross_kv.1, false)
+    fn project_kv(&self, xs: &Tensor) -> Result<(Tensor, Tensor)> {
+        let kv = self.kv_proj.forward(xs)?;
+        let k = split_heads(&kv.narrow(2, 0, self.d_model)?, self.heads, self.head_dim)?;
+        let v = split_heads(
+            &kv.narrow(2, self.d_model, self.d_model)?,
+            self.heads,
+            self.head_dim,
+        )?;
+        Ok((k, v))
+    }
+
+    fn forward(&self, xs: &Tensor, cross_kv: &(Tensor, Tensor)) -> Result<Tensor> {
+        let (batch, seq, _) = xs.dims3()?;
+        let q = split_heads(&self.q_proj.forward(xs)?, self.heads, self.head_dim)?;
+        let out = attend_with_backend(self.backend, &q, &cross_kv.0, &cross_kv.1, self.scale, false)?;
+        let merged = merge_heads(&out, batch, seq, self.d_model)?;
+        self.out_proj.forward(&merged)
     }
 }
 
 fn causal_mask(q_len: usize, k_len: usize, device: &Device, dtype: DType) -> Result<Tensor> {
     let past = k_len.saturating_sub(q_len);
+    causal_mask_slice(q_len, k_len, past, device, dtype)
+}
+
+fn causal_mask_slice(
+    q_len: usize,
+    k_len: usize,
+    past_offset: usize,
+    device: &Device,
+    dtype: DType,
+) -> Result<Tensor> {
     let mut data = vec![0.0f32; q_len * k_len];
     for q in 0..q_len {
-        let limit = past + q;
+        let limit = past_offset + q;
         for k in (limit + 1)..k_len {
             data[q * k_len + k] = -1e4;
         }
@@ -146,7 +274,7 @@ fn causal_mask(q_len: usize, k_len: usize, device: &Device, dtype: DType) -> Res
 }
 
 struct EncoderLayer {
-    self_attn: MultiHeadAttention,
+    self_attn: FusedSelfAttention,
     self_attn_layer_norm: StableLayerNorm,
     fc1: Linear,
     fc2: Linear,
@@ -154,12 +282,12 @@ struct EncoderLayer {
 }
 
 impl EncoderLayer {
-    fn new(cfg: &WhisperConfig, use_metal_sdpa: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &WhisperConfig, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            self_attn: MultiHeadAttention::new(
+            self_attn: FusedSelfAttention::new(
                 cfg.d_model,
                 cfg.encoder_attention_heads,
-                use_metal_sdpa,
+                backend,
                 vb.pp("self_attn"),
             )?,
             self_attn_layer_norm: StableLayerNorm::new(cfg.d_model, vb.pp("self_attn_layer_norm"))?,
@@ -172,7 +300,7 @@ impl EncoderLayer {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let residual = xs;
         let h = self.self_attn_layer_norm.forward(xs)?;
-        let h = self.self_attn.forward_self(&h, None, false)?;
+        let h = self.self_attn.forward(&h, None, false)?;
         let xs = (residual + h)?;
         let residual = &xs;
         let h = self.final_layer_norm.forward(&xs)?;
@@ -183,9 +311,9 @@ impl EncoderLayer {
 }
 
 struct DecoderLayer {
-    self_attn: MultiHeadAttention,
+    self_attn: FusedSelfAttention,
     self_attn_layer_norm: StableLayerNorm,
-    encoder_attn: MultiHeadAttention,
+    encoder_attn: FusedCrossAttention,
     encoder_attn_layer_norm: StableLayerNorm,
     fc1: Linear,
     fc2: Linear,
@@ -193,19 +321,19 @@ struct DecoderLayer {
 }
 
 impl DecoderLayer {
-    fn new(cfg: &WhisperConfig, use_metal_sdpa: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &WhisperConfig, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
         Ok(Self {
-            self_attn: MultiHeadAttention::new(
+            self_attn: FusedSelfAttention::new(
                 cfg.d_model,
                 cfg.decoder_attention_heads,
-                use_metal_sdpa,
+                backend,
                 vb.pp("self_attn"),
             )?,
             self_attn_layer_norm: StableLayerNorm::new(cfg.d_model, vb.pp("self_attn_layer_norm"))?,
-            encoder_attn: MultiHeadAttention::new(
+            encoder_attn: FusedCrossAttention::new(
                 cfg.d_model,
                 cfg.decoder_attention_heads,
-                use_metal_sdpa,
+                backend,
                 vb.pp("encoder_attn"),
             )?,
             encoder_attn_layer_norm: StableLayerNorm::new(
@@ -230,12 +358,12 @@ impl DecoderLayer {
     ) -> Result<Tensor> {
         let residual = xs;
         let h = self.self_attn_layer_norm.forward(xs)?;
-        let h = self.self_attn.forward_self(&h, Some(self_kv), true)?;
+        let h = self.self_attn.forward(&h, Some(self_kv), true)?;
         let xs = (residual + h)?;
 
         let residual = &xs;
         let h = self.encoder_attn_layer_norm.forward(&xs)?;
-        let h = self.encoder_attn.forward_cross(&h, cross_kv)?;
+        let h = self.encoder_attn.forward(&h, cross_kv)?;
         let xs = (residual + h)?;
 
         let residual = &xs;
@@ -255,7 +383,7 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    fn new(cfg: &WhisperConfig, use_metal_sdpa: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &WhisperConfig, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
         let conv1 = conv1d(
             cfg.num_mel_bins,
             cfg.d_model,
@@ -282,7 +410,7 @@ impl Encoder {
             "embed_positions.weight",
         )?;
         let layers = (0..cfg.encoder_layers)
-            .map(|i| EncoderLayer::new(cfg, use_metal_sdpa, vb.pp(format!("layers.{i}"))))
+            .map(|i| EncoderLayer::new(cfg, backend, vb.pp(format!("layers.{i}"))))
             .collect::<Result<Vec<_>>>()?;
         let layer_norm = StableLayerNorm::new(cfg.d_model, vb.pp("layer_norm"))?;
         Ok(Self {
@@ -337,15 +465,15 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    fn new(cfg: &WhisperConfig, use_metal_sdpa: bool, vb: VarBuilder) -> Result<Self> {
+    fn new(cfg: &WhisperConfig, backend: AttentionBackend, vb: VarBuilder) -> Result<Self> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.d_model, vb.pp("embed_tokens"))?;
-        let proj_out_t = embed_tokens.embeddings().t()?.contiguous()?;
+        let proj_out_t = embed_tokens.embeddings().t()?;
         let embed_positions = vb.get(
             (cfg.max_target_positions, cfg.d_model),
             "embed_positions.weight",
         )?;
         let layers = (0..cfg.decoder_layers)
-            .map(|i| DecoderLayer::new(cfg, use_metal_sdpa, vb.pp(format!("layers.{i}"))))
+            .map(|i| DecoderLayer::new(cfg, backend, vb.pp(format!("layers.{i}"))))
             .collect::<Result<Vec<_>>>()?;
         let layer_norm = StableLayerNorm::new(cfg.d_model, vb.pp("layer_norm"))?;
         let embed_scale = cfg.scale_embedding.then(|| (cfg.d_model as f64).sqrt());
@@ -412,18 +540,24 @@ impl WhisperModel {
         vb: VarBuilder,
     ) -> InlResult<Self> {
         let head_dim = cfg.encoder_head_dim();
-        let backend = AttentionBackend::resolve(attention, vb.device(), vb.dtype(), head_dim)?;
-        let use_metal_sdpa = backend == AttentionBackend::MetalSdpa
-            && cfg.encoder_head_dim() == cfg.decoder_head_dim();
-        let attention_label = if use_metal_sdpa {
-            "metal_sdpa"
+        let resolved = AttentionBackend::resolve(attention, vb.device(), vb.dtype(), head_dim)?;
+        let backend = if resolved == AttentionBackend::MetalSdpa
+            && cfg.encoder_head_dim() != cfg.decoder_head_dim()
+        {
+            AttentionBackend::Tiled
         } else {
-            "eager"
+            resolved
+        };
+        let attention_label = match backend {
+            AttentionBackend::MetalSdpa => "metal_sdpa",
+            AttentionBackend::CpuFlash => "cpu_flash",
+            AttentionBackend::Tiled => "tiled",
+            AttentionBackend::Eager => "eager",
         };
         let model_vb = vb.pp("model");
-        let encoder = Encoder::new(&cfg, use_metal_sdpa, model_vb.pp("encoder"))
+        let encoder = Encoder::new(&cfg, backend, model_vb.pp("encoder"))
             .map_err(|e| inl_core::InlError::Inference(format!("whisper encoder load: {e}")))?;
-        let decoder = Decoder::new(&cfg, use_metal_sdpa, model_vb.pp("decoder"))
+        let decoder = Decoder::new(&cfg, backend, model_vb.pp("decoder"))
             .map_err(|e| inl_core::InlError::Inference(format!("whisper decoder load: {e}")))?;
         Ok(Self {
             encoder,
@@ -444,6 +578,17 @@ impl WhisperModel {
     pub fn decode_step(&self, tokens: &Tensor, cache: &mut DecoderCache) -> Result<Vec<f32>> {
         let logits = self.decoder.forward_last_logits(tokens, cache)?;
         logits.squeeze(0)?.to_vec1::<f32>()
+    }
+
+    pub fn decode_step_argmax(
+        &self,
+        tokens: &Tensor,
+        cache: &mut DecoderCache,
+        suppress_mask: &Tensor,
+    ) -> Result<u32> {
+        let logits = self.decoder.forward_last_logits(tokens, cache)?;
+        let masked = logits.broadcast_add(suppress_mask)?;
+        masked.argmax(D::Minus1)?.squeeze(0)?.to_scalar::<u32>()
     }
 }
 
@@ -589,6 +734,86 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_diff < 1e-5, "kv cache diverged by {max_diff}");
+    }
+
+    #[test]
+    fn cpu_flash_and_tiled_match_eager_on_encoder_and_decoder() {
+        let cfg = tiny_config();
+        let device = Device::Cpu;
+        let weights = tiny_weights(&cfg, &device, DType::F32);
+        let eager = WhisperModel::load(
+            cfg.clone(),
+            AttentionRequest::Eager,
+            VarBuilder::from_tensors(weights.clone(), DType::F32, &device),
+        )
+        .unwrap();
+        let flash = WhisperModel::load(
+            cfg.clone(),
+            AttentionRequest::Auto,
+            VarBuilder::from_tensors(weights.clone(), DType::F32, &device),
+        )
+        .unwrap();
+        let tiled = WhisperModel::load(
+            cfg.clone(),
+            AttentionRequest::Tiled,
+            VarBuilder::from_tensors(weights, DType::F32, &device),
+        )
+        .unwrap();
+        assert_eq!(flash.attention_label, "cpu_flash");
+        assert_eq!(tiled.attention_label, "tiled");
+
+        let mel = Tensor::from_vec(seeded(16 * 32, 77), (1, 16, 32), &device).unwrap();
+        let enc_e = eager.encode(&mel).unwrap();
+        let enc_f = flash.encode(&mel).unwrap();
+        let enc_t = tiled.encode(&mel).unwrap();
+
+        let seq = Tensor::from_vec(vec![1u32, 5, 11], (1, 3), &device).unwrap();
+        let mut ce = eager.init_decoder_cache(&enc_e).unwrap();
+        let mut cf = flash.init_decoder_cache(&enc_f).unwrap();
+        let mut ct = tiled.init_decoder_cache(&enc_t).unwrap();
+        let le = eager.decode_step(&seq, &mut ce).unwrap();
+        let lf = flash.decode_step(&seq, &mut cf).unwrap();
+        let lt = tiled.decode_step(&seq, &mut ct).unwrap();
+
+        let df = le
+            .iter()
+            .zip(lf.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dt = le
+            .iter()
+            .zip(lt.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(df < 1e-4, "cpu_flash diff {df}");
+        assert!(dt < 1e-4, "tiled diff {dt}");
+    }
+
+    #[test]
+    fn decode_step_argmax_matches_cpu_suppression() {
+        let cfg = tiny_config();
+        let device = Device::Cpu;
+        let vb =
+            VarBuilder::from_tensors(tiny_weights(&cfg, &device, DType::F32), DType::F32, &device);
+        let model = WhisperModel::load(cfg.clone(), AttentionRequest::Eager, vb).unwrap();
+        let mel = Tensor::from_vec(seeded(16 * 32, 55), (1, 16, 32), &device).unwrap();
+        let enc = model.encode(&mel).unwrap();
+
+        let mut c1 = model.init_decoder_cache(&enc).unwrap();
+        let mut c2 = model.init_decoder_cache(&enc).unwrap();
+        let tokens = Tensor::from_vec(vec![1u32, 4], (1, 2), &device).unwrap();
+        let mut logits = model.decode_step(&tokens, &mut c1).unwrap();
+        let top_unmasked = crate::config::argmax(&logits);
+
+        let mut mask_vec = vec![0.0f32; cfg.vocab_size];
+        mask_vec[top_unmasked as usize] = f32::NEG_INFINITY;
+        logits[top_unmasked as usize] = f32::NEG_INFINITY;
+        let expected = crate::config::argmax(&logits);
+
+        let mask = Tensor::from_vec(mask_vec, (1, cfg.vocab_size), &device).unwrap();
+        let actual = model.decode_step_argmax(&tokens, &mut c2, &mask).unwrap();
+        assert_eq!(actual, expected);
+        assert_ne!(actual, top_unmasked);
     }
 
     #[cfg(target_os = "macos")]

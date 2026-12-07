@@ -7,8 +7,10 @@ use crate::config::{
 };
 use crate::whisper::WhisperModel;
 use async_trait::async_trait;
-use candle_core::{DType, Device, Tensor};
-use candle_nn::VarBuilder;
+use candle_core::safetensors::MmapedSafetensors;
+use candle_core::{DType, Device, Shape, Tensor};
+use candle_nn::var_builder::SimpleBackend;
+use candle_nn::{Init, VarBuilder};
 use inl_core::attention::AttentionRequest;
 use inl_core::device::{
     cuda_prefers_bf16, device_label, dtype_name, model_cache_dir, resolve_device, DeviceSpec,
@@ -23,9 +25,62 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 
-pub const DEFAULT_STT_MODEL: &str = "openai/whisper-base";
+pub const WHISPER_SMALL_MODEL: &str = "openai/whisper-small";
+pub const WHISPER_BASE_MODEL: &str = "openai/whisper-base";
+pub const WHISPER_TINY_MODEL: &str = "openai/whisper-tiny";
+pub const DEFAULT_STT_MODEL: &str = WHISPER_SMALL_MODEL;
 pub const DEFAULT_MAX_TOKENS_PER_CHUNK: usize = 224;
 pub const DEFAULT_NO_SPEECH_THRESHOLD: f32 = 0.85;
+
+struct StagedSafetensorsBackend {
+    inner: MmapedSafetensors,
+}
+
+impl SimpleBackend for StagedSafetensorsBackend {
+    fn get(
+        &self,
+        s: Shape,
+        name: &str,
+        _h: Init,
+        dtype: DType,
+        dev: &Device,
+    ) -> candle_core::Result<Tensor> {
+        let tensor = self.get_unchecked(name, dtype, dev)?;
+        if tensor.shape() != &s {
+            candle_core::bail!(
+                "shape mismatch for {name}: expected {s:?}, got {:?}",
+                tensor.shape()
+            );
+        }
+        Ok(tensor)
+    }
+
+    fn get_unchecked(&self, name: &str, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
+        let cpu = self.inner.load(name, &Device::Cpu)?;
+        let cast = if cpu.dtype() != dtype {
+            cpu.to_dtype(dtype)?
+        } else {
+            cpu
+        };
+        cast.to_device(dev)
+    }
+
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.inner.get(name).is_ok()
+    }
+}
+
+fn build_suppress_mask(
+    special: &SpecialTokens,
+    vocab_size: usize,
+    is_first_step: bool,
+    device: &Device,
+) -> Result<Tensor> {
+    let mut mask = vec![0.0f32; vocab_size];
+    special.suppress_logits(&mut mask, is_first_step);
+    Tensor::from_vec(mask, (1, vocab_size), device)
+        .map_err(|e| InlError::Inference(format!("whisper suppress mask: {e}")))
+}
 
 #[derive(Debug, Clone)]
 pub struct SttOptions {
@@ -100,6 +155,8 @@ struct LoadedWhisper {
     mel: MelSpectrogram,
     tokenizer: Tokenizer,
     special: SpecialTokens,
+    suppress_mask: Tensor,
+    begin_suppress_mask: Tensor,
     device: Device,
     dtype: DType,
     info: EngineInfo,
@@ -183,13 +240,30 @@ fn load_native(options: &SttOptions) -> Result<LoadedWhisper> {
     let special = SpecialTokens::resolve(&cfg, gen_cfg.as_ref(), &tokenizer);
 
     let weights = source.weight_files()?;
-    // SAFETY: memory-mapped safetensors files are immutable inside the model cache.
-    let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(&weights, dtype, &device)
-            .map_err(|e| InlError::Inference(format!("whisper weights load: {e}")))?
-    };
+    let vocab_size = cfg.vocab_size;
     let max_length = cfg.max_target_positions;
+    let vb = if !device.is_cpu() && dtype != DType::F32 {
+        // SAFETY: memory-mapped safetensors files are immutable inside the model cache.
+        let mmap = unsafe {
+            MmapedSafetensors::multi(&weights)
+                .map_err(|e| InlError::Inference(format!("whisper weights mmap: {e}")))?
+        };
+        VarBuilder::from_backend(
+            Box::new(StagedSafetensorsBackend { inner: mmap }),
+            dtype,
+            device.clone(),
+        )
+    } else {
+        // SAFETY: memory-mapped safetensors files are immutable inside the model cache.
+        unsafe {
+            VarBuilder::from_mmaped_safetensors(&weights, dtype, &device)
+                .map_err(|e| InlError::Inference(format!("whisper weights load: {e}")))?
+        }
+    };
     let model = WhisperModel::load(cfg, options.attention, vb)?;
+    let suppress_mask = build_suppress_mask(&special, vocab_size, false, &device)?;
+    let begin_suppress_mask = build_suppress_mask(&special, vocab_size, true, &device)?;
+    let _ = device.synchronize();
 
     let info = EngineInfo {
         model_id: options.id.clone(),
@@ -206,6 +280,8 @@ fn load_native(options: &SttOptions) -> Result<LoadedWhisper> {
         mel,
         tokenizer,
         special,
+        suppress_mask,
+        begin_suppress_mask,
         device,
         dtype,
         info,
@@ -317,26 +393,35 @@ fn run_transcription(
         let feed_len = feed_prompt.len();
         let prompt_tensor = Tensor::from_vec(feed_prompt, (1, feed_len), &loaded.device)
             .map_err(|e| InlError::Inference(format!("whisper prompt tensor: {e}")))?;
-        let mut logits = model
-            .decode_step(&prompt_tensor, &mut cache)
-            .map_err(|e| InlError::Inference(format!("whisper prefill: {e}")))?;
 
-        if explicit_lang.is_some() || !loaded.special.is_multilingual {
+        let check_no_speech_after_prefill =
+            (explicit_lang.is_some() || !loaded.special.is_multilingual)
+                && loaded.special.no_speech.is_some();
+
+        let first_token = if check_no_speech_after_prefill {
+            let mut logits = model
+                .decode_step(&prompt_tensor, &mut cache)
+                .map_err(|e| InlError::Inference(format!("whisper prefill: {e}")))?;
             if let Some(ns_id) = loaded.special.no_speech {
                 if softmax_prob(&logits, ns_id as usize) > options.no_speech_threshold {
                     continue;
                 }
             }
-        }
+            loaded.special.suppress_logits(&mut logits, true);
+            argmax(&logits)
+        } else {
+            model
+                .decode_step_argmax(&prompt_tensor, &mut cache, &loaded.begin_suppress_mask)
+                .map_err(|e| InlError::Inference(format!("whisper prefill: {e}")))?
+        };
 
         let max_new = options
             .max_tokens_per_chunk
             .min(model.config.max_target_positions.saturating_sub(prompt_len));
         let mut generated = Vec::with_capacity(max_new.min(128));
+        let mut next_token = first_token;
 
         for step in 0..max_new {
-            loaded.special.suppress_logits(&mut logits, step == 0);
-            let next_token = argmax(&logits);
             if next_token == loaded.special.eot {
                 break;
             }
@@ -350,8 +435,8 @@ fn run_transcription(
             }
             let next_tensor = Tensor::from_vec(vec![next_token], (1, 1), &loaded.device)
                 .map_err(|e| InlError::Inference(format!("whisper token tensor: {e}")))?;
-            logits = model
-                .decode_step(&next_tensor, &mut cache)
+            next_token = model
+                .decode_step_argmax(&next_tensor, &mut cache, &loaded.suppress_mask)
                 .map_err(|e| InlError::Inference(format!("whisper decode step: {e}")))?;
         }
 

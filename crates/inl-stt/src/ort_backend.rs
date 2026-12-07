@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokenizers::Tokenizer;
 
-pub const DEFAULT_ORT_STT_MODEL: &str = "onnx-community/whisper-base";
+pub const DEFAULT_ORT_STT_MODEL: &str = "onnx-community/whisper-small";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OrtSttDevice {
@@ -548,12 +548,12 @@ impl OrtWhisperTranscriber {
 }
 
 fn resolve_ort_model_id(id: &str) -> String {
-    if id.eq_ignore_ascii_case(crate::native::DEFAULT_STT_MODEL) {
-        DEFAULT_ORT_STT_MODEL.to_string()
-    } else if id.eq_ignore_ascii_case("openai/whisper-tiny") {
-        "onnx-community/whisper-tiny".to_string()
-    } else if id.eq_ignore_ascii_case("openai/whisper-small") {
+    if id.eq_ignore_ascii_case(crate::native::WHISPER_SMALL_MODEL) {
         "onnx-community/whisper-small".to_string()
+    } else if id.eq_ignore_ascii_case(crate::native::WHISPER_BASE_MODEL) {
+        "onnx-community/whisper-base".to_string()
+    } else if id.eq_ignore_ascii_case(crate::native::WHISPER_TINY_MODEL) {
+        "onnx-community/whisper-tiny".to_string()
     } else {
         id.to_string()
     }
