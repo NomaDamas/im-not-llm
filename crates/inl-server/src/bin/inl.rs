@@ -95,6 +95,8 @@ struct ServeArgs {
     /// one vector per token. Optional, like `--sparse`.
     #[arg(long)]
     late: bool,
+    #[arg(long)]
+    transcribe: bool,
     /// With `--multimodal`: the towers to load, comma-separated from `text`,
     /// `image`, `video` and `audio` (default: every tower the checkpoint has,
     /// on `--device ane` too: video frames go through the image tower and the
@@ -112,7 +114,7 @@ struct ServeArgs {
 
 impl ServeArgs {
     fn kind(&self) -> Result<EngineKind> {
-        match kind_flag(self.sparse, self.multimodal, self.late)? {
+        match kind_flag(self.sparse, self.multimodal, self.late, self.transcribe)? {
             Some(kind) => Ok(kind),
             None => engines::detect_kind(&self.engine_args()),
         }
@@ -155,11 +157,13 @@ struct DiscoverArgs {
     /// Only look for a late-interaction encoder.
     #[arg(long)]
     late: bool,
+    #[arg(long)]
+    transcribe: bool,
 }
 
 impl DiscoverArgs {
     async fn client(&self) -> Result<Option<DaemonClient>> {
-        let kinds = match kind_flag(self.sparse, self.multimodal, self.late)? {
+        let kinds = match kind_flag(self.sparse, self.multimodal, self.late, self.transcribe)? {
             Some(kind) => vec![kind],
             None if self.model.as_deref().is_none_or(str::is_empty) => vec![EngineKind::Dense],
             None => vec![
@@ -167,6 +171,7 @@ impl DiscoverArgs {
                 EngineKind::Sparse,
                 EngineKind::Multimodal,
                 EngineKind::Late,
+                EngineKind::Transcribe,
             ],
         };
         let engine_args = EngineArgs {
@@ -210,14 +215,21 @@ impl DiscoverArgs {
 
 const NO_SERVER: &str = "inl: no running server found (start one with `inl serve`)";
 
-fn kind_flag(sparse: bool, multimodal: bool, late: bool) -> Result<Option<EngineKind>> {
-    match (sparse, multimodal, late) {
-        (false, false, false) => Ok(None),
-        (true, false, false) => Ok(Some(EngineKind::Sparse)),
-        (false, true, false) => Ok(Some(EngineKind::Multimodal)),
-        (false, false, true) => Ok(Some(EngineKind::Late)),
+fn kind_flag(
+    sparse: bool,
+    multimodal: bool,
+    late: bool,
+    transcribe: bool,
+) -> Result<Option<EngineKind>> {
+    match (sparse, multimodal, late, transcribe) {
+        (false, false, false, false) => Ok(None),
+        (true, false, false, false) => Ok(Some(EngineKind::Sparse)),
+        (false, true, false, false) => Ok(Some(EngineKind::Multimodal)),
+        (false, false, true, false) => Ok(Some(EngineKind::Late)),
+        (false, false, false, true) => Ok(Some(EngineKind::Transcribe)),
         _ => Err(InlError::Config(
-            "`--sparse`, `--multimodal` and `--late` are mutually exclusive".to_string(),
+            "`--sparse`, `--multimodal`, `--late` and `--transcribe` are mutually exclusive"
+                .to_string(),
         )),
     }
 }

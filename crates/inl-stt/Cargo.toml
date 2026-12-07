@@ -1,0 +1,47 @@
+[package]
+name = "inl-stt"
+description = "On-device multilingual speech-to-text (Whisper) engine for CPU, Metal, CUDA, DirectML, CoreML/ANE, ROCm, and OpenVINO"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = []
+cuda = ["inl-core/cuda", "candle-core/cuda", "candle-nn/cuda"]
+cudnn = ["cuda", "inl-core/cudnn", "candle-core/cudnn", "candle-nn/cudnn"]
+accelerate = ["inl-core/accelerate", "candle-core/accelerate", "candle-nn/accelerate"]
+mkl = ["inl-core/mkl", "candle-core/mkl", "candle-nn/mkl"]
+ort = ["dep:ort", "dep:half"]
+directml = ["ort", "ort/directml"]
+ort-cuda = ["ort", "ort/cuda"]
+coreml = ["ort", "ort/coreml"]
+rocm = ["ort", "ort/rocm"]
+openvino = ["ort", "ort/openvino"]
+webgpu = ["ort", "ort/webgpu"]
+
+[dependencies]
+inl-core.workspace = true
+async-trait.workspace = true
+candle-core.workspace = true
+candle-nn.workspace = true
+half = { version = "2", optional = true }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "api-24", "half"], optional = true }
+rustfft = "6"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.11.1", features = ["metal"] }
+candle-nn = { version = "0.11.1", features = ["metal"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

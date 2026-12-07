@@ -85,3 +85,37 @@ pub trait MultimodalEngine: Send + Sync {
 
     fn is_loaded(&self) -> bool;
 }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscribeRequest {
+    pub audio: Vec<u8>,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscribeSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscribeOutput {
+    pub text: String,
+    pub language: Option<String>,
+    pub duration: f64,
+    pub segments: Vec<TranscribeSegment>,
+}
+
+#[async_trait]
+pub trait TranscribeEngine: Send + Sync {
+    async fn load(&self) -> Result<EngineInfo>;
+
+    async fn transcribe(&self, request: TranscribeRequest) -> Result<TranscribeOutput>;
+
+    async fn unload(&self) -> bool;
+
+    fn is_loaded(&self) -> bool;
+}

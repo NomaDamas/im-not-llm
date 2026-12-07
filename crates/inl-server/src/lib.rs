@@ -1,6 +1,6 @@
 use axum::body::{Body, Bytes};
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -11,7 +11,7 @@ use http_body_util::BodyExt;
 use inl_core::device::cache_root;
 use inl_core::{
     DenseEngine, EngineInfo, InlError, MediaBytes, Modality, MultimodalEngine, MultimodalInput,
-    Result,
+    Result, TranscribeEngine, TranscribeOutput, TranscribeRequest,
 };
 use inl_late::{LateEngine, MultiVector, Task};
 use inl_sparse::{SparseEngine, SparseVector};
@@ -64,6 +64,7 @@ pub enum EngineKind {
     Sparse,
     Multimodal,
     Late,
+    Transcribe,
 }
 
 impl EngineKind {
@@ -73,6 +74,7 @@ impl EngineKind {
             Self::Sparse => "sparse",
             Self::Multimodal => "multimodal",
             Self::Late => "late",
+            Self::Transcribe => "transcribe",
         }
     }
 }
@@ -83,6 +85,7 @@ pub enum Engine {
     Sparse(Arc<dyn SparseEngine>),
     Multimodal(Arc<dyn MultimodalEngine>),
     Late(Arc<dyn LateEngine>),
+    Transcribe(Arc<dyn TranscribeEngine>),
 }
 
 impl Engine {
@@ -102,12 +105,17 @@ impl Engine {
         Self::Late(engine)
     }
 
+    pub fn transcribe(engine: Arc<dyn TranscribeEngine>) -> Self {
+        Self::Transcribe(engine)
+    }
+
     pub fn kind(&self) -> EngineKind {
         match self {
             Self::Dense(_) => EngineKind::Dense,
             Self::Sparse(_) => EngineKind::Sparse,
             Self::Multimodal(_) => EngineKind::Multimodal,
             Self::Late(_) => EngineKind::Late,
+            Self::Transcribe(_) => EngineKind::Transcribe,
         }
     }
 
@@ -117,6 +125,7 @@ impl Engine {
             Self::Sparse(engine) => engine.load().await,
             Self::Multimodal(engine) => engine.load().await,
             Self::Late(engine) => engine.load().await,
+            Self::Transcribe(engine) => engine.load().await,
         }
     }
 
@@ -124,10 +133,12 @@ impl Engine {
         match self {
             Self::Dense(engine) => engine.token_counts(texts).await,
             Self::Sparse(engine) => engine.token_counts(texts).await,
-            Self::Multimodal(_) | Self::Late(_) => Err(InlError::Config(format!(
-                "token counts are not available for a {} engine",
-                self.kind().as_str()
-            ))),
+            Self::Multimodal(_) | Self::Late(_) | Self::Transcribe(_) => {
+                Err(InlError::Config(format!(
+                    "token counts are not available for a {} engine",
+                    self.kind().as_str()
+                )))
+            }
         }
     }
 
@@ -167,12 +178,22 @@ impl Engine {
         }
     }
 
+    async fn transcribe_audio(&self, request: TranscribeRequest) -> Result<TranscribeOutput> {
+        match self {
+            Self::Transcribe(engine) => engine.transcribe(request).await,
+            _ => Err(InlError::Config(
+                "this server has no transcription engine".to_string(),
+            )),
+        }
+    }
+
     pub async fn unload(&self) -> bool {
         match self {
             Self::Dense(engine) => engine.unload().await,
             Self::Sparse(engine) => engine.unload().await,
             Self::Multimodal(engine) => engine.unload().await,
             Self::Late(engine) => engine.unload().await,
+            Self::Transcribe(engine) => engine.unload().await,
         }
     }
 
@@ -182,6 +203,7 @@ impl Engine {
             Self::Sparse(engine) => engine.is_loaded(),
             Self::Multimodal(engine) => engine.is_loaded(),
             Self::Late(engine) => engine.is_loaded(),
+            Self::Transcribe(engine) => engine.is_loaded(),
         }
     }
 }
@@ -442,6 +464,7 @@ pub fn instance_key(key: &InstanceKey) -> Result<String> {
         EngineKind::Sparse => "-sparse",
         EngineKind::Multimodal => "-multimodal",
         EngineKind::Late => "-late",
+        EngineKind::Transcribe => "-transcribe",
     };
     Ok(format!("{name}{infix}-{}", &digest[..12]))
 }
@@ -523,6 +546,13 @@ pub async fn start_multimodal(
 
 pub async fn start_late(engine: Arc<dyn LateEngine>, options: ServeOptions) -> Result<Started> {
     start_engine(Engine::late(engine), options).await
+}
+
+pub async fn start_transcribe(
+    engine: Arc<dyn TranscribeEngine>,
+    options: ServeOptions,
+) -> Result<Started> {
+    start_engine(Engine::transcribe(engine), options).await
 }
 
 async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> {
@@ -796,6 +826,12 @@ fn router(state: Arc<AppState>, max_request_bytes: usize) -> Router {
             .route("/embed_multimodal", post(embed_multimodal))
             .route("/v1/embeddings", post(openai_embeddings)),
         EngineKind::Late => Router::new().route("/embed", post(late_embed)),
+        EngineKind::Transcribe => Router::new()
+            .route("/transcribe", post(transcribe_json))
+            .route(
+                "/v1/audio/transcriptions",
+                post(openai_audio_transcriptions),
+            ),
     };
     let budget = Arc::new(BodyBudget::new(max_request_bytes));
     let embeddings = embeddings.route_layer(middleware::from_fn_with_state(budget, admit_body));
@@ -847,7 +883,10 @@ async fn admit_body(
     } else {
         None
     };
-    let protocol = if request.uri().path() == "/v1/embeddings" {
+    let protocol = if matches!(
+        request.uri().path(),
+        "/v1/embeddings" | "/v1/audio/transcriptions"
+    ) {
         Protocol::OpenAi
     } else {
         Protocol::Tei
@@ -1279,6 +1318,10 @@ async fn tei_embed(
                 StatusCode::NOT_FOUND,
                 "this server serves token vectors; send `{kind, role, value}` inputs",
             )),
+            Engine::Transcribe(_) => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "this server serves audio transcriptions; use /v1/audio/transcriptions or /transcribe",
+            )),
         }
     }
     .await;
@@ -1396,6 +1439,12 @@ async fn openai_embeddings(
                 return Err(ApiError::new(
                     StatusCode::NOT_FOUND,
                     "this server serves token vectors (late interaction); use /embed",
+                ))
+            }
+            Engine::Transcribe(_) => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "this server serves audio transcriptions; use /v1/audio/transcriptions",
                 ))
             }
             Engine::Sparse(_) => {
@@ -1858,6 +1907,255 @@ async fn late_embed(
     match result {
         Ok(body) => Json(body).into_response(),
         Err(error) => error.render(Protocol::Tei),
+    }
+}
+
+#[derive(Deserialize)]
+struct TranscribeJsonRequest {
+    audio: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    language: Option<String>,
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+async fn transcribe_json(
+    State(app): State<BodyLimited>,
+    body: std::result::Result<Bytes, BytesRejection>,
+) -> Response {
+    let state = &app.state;
+    let _busy = state.busy();
+    let result = async {
+        let request: TranscribeJsonRequest = parse_body(body, app.max_request_bytes)?;
+        if let Some(model) = &request.model {
+            if !state.serves_model(model) {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "the model `{model}` is not served here; this server serves `{}`",
+                        state.info.model_id
+                    ),
+                )
+                .with_code("model_not_found"));
+            }
+        }
+        let media = decode_media(&request.audio)
+            .map_err(|message| ApiError::new(StatusCode::BAD_REQUEST, message))?;
+        let out = state
+            .engine
+            .transcribe_audio(TranscribeRequest {
+                audio: media.bytes,
+                language: request.language,
+                prompt: request.prompt,
+                temperature: request.temperature,
+            })
+            .await
+            .map_err(|error| engine_error(state, error))?;
+        let segments: Vec<serde_json::Value> = out
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(id, seg)| {
+                json!({
+                    "id": id,
+                    "start": seg.start,
+                    "end": seg.end,
+                    "text": seg.text,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "model": state.info.model_id,
+            "text": out.text,
+            "language": out.language,
+            "duration": out.duration,
+            "segments": segments,
+        }))
+    }
+    .await;
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(error) => error.render(Protocol::Tei),
+    }
+}
+
+async fn openai_audio_transcriptions(
+    State(app): State<BodyLimited>,
+    mut multipart: Multipart,
+) -> Response {
+    let state = &app.state;
+    let _busy = state.busy();
+    let result = async {
+        let mut audio: Option<Vec<u8>> = None;
+        let mut model: Option<String> = None;
+        let mut language: Option<String> = None;
+        let mut prompt: Option<String> = None;
+        let mut response_format = "json".to_string();
+        let mut temperature: Option<f32> = None;
+
+        while let Some(field) = multipart.next_field().await.map_err(|error| {
+            ApiError::new(StatusCode::BAD_REQUEST, format!("multipart: {error}"))
+        })? {
+            let name = field.name().unwrap_or("").to_string();
+            match name.as_str() {
+                "file" => {
+                    let bytes = field.bytes().await.map_err(|error| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("audio file read: {error}"))
+                    })?;
+                    audio = Some(bytes.to_vec());
+                }
+                "model" => {
+                    let text = field.text().await.map_err(|error| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("model field: {error}"))
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        model = Some(trimmed.to_string());
+                    }
+                }
+                "language" => {
+                    let text = field.text().await.map_err(|error| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("language field: {error}"))
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        language = Some(trimmed.to_string());
+                    }
+                }
+                "prompt" => {
+                    let text = field.text().await.map_err(|error| {
+                        ApiError::new(StatusCode::BAD_REQUEST, format!("prompt field: {error}"))
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        prompt = Some(trimmed.to_string());
+                    }
+                }
+                "response_format" => {
+                    let text = field.text().await.map_err(|error| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("response_format field: {error}"),
+                        )
+                    })?;
+                    let trimmed = text.trim().to_ascii_lowercase();
+                    if !trimmed.is_empty() {
+                        response_format = trimmed;
+                    }
+                }
+                "temperature" => {
+                    let text = field.text().await.map_err(|error| {
+                        ApiError::new(
+                            StatusCode::BAD_REQUEST,
+                            format!("temperature field: {error}"),
+                        )
+                    })?;
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        let parsed = trimmed.parse::<f32>().map_err(|_| {
+                            ApiError::new(
+                                StatusCode::BAD_REQUEST,
+                                format!("invalid temperature {trimmed:?}"),
+                            )
+                        })?;
+                        temperature = Some(parsed);
+                    }
+                }
+                _ => {
+                    let _ = field.bytes().await;
+                }
+            }
+        }
+
+        if let Some(requested_model) = &model {
+            if !state.serves_model(requested_model) {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    format!(
+                        "the model `{requested_model}` is not served here; this server serves `{}`",
+                        state.info.model_id
+                    ),
+                )
+                .with_code("model_not_found"));
+            }
+        }
+
+        let audio = audio.filter(|bytes| !bytes.is_empty()).ok_or_else(|| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "missing required multipart field `file`",
+            )
+        })?;
+
+        let out = state
+            .engine
+            .transcribe_audio(TranscribeRequest {
+                audio,
+                language,
+                prompt,
+                temperature,
+            })
+            .await
+            .map_err(|error| engine_error(state, error))?;
+
+        match response_format.as_str() {
+            "text" => Ok((
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8",
+                )],
+                out.text,
+            )
+                .into_response()),
+            "verbose_json" => {
+                let segments: Vec<serde_json::Value> = out
+                    .segments
+                    .iter()
+                    .enumerate()
+                    .map(|(id, seg)| {
+                        json!({
+                            "id": id,
+                            "start": seg.start,
+                            "end": seg.end,
+                            "text": seg.text,
+                        })
+                    })
+                    .collect();
+                Ok(Json(json!({
+                    "task": "transcribe",
+                    "language": out.language,
+                    "duration": out.duration,
+                    "text": out.text,
+                    "segments": segments,
+                }))
+                .into_response())
+            }
+            "json" => Ok(Json(json!({
+                "text": out.text,
+                "language": out.language,
+                "duration": out.duration,
+                "usage": {
+                    "type": "duration",
+                    "seconds": out.duration,
+                },
+            }))
+            .into_response()),
+            other => Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unsupported response_format {other:?}: expected json, verbose_json, or text"
+                ),
+            )),
+        }
+    }
+    .await;
+    match result {
+        Ok(response) => response,
+        Err(error) => error.render(Protocol::OpenAi),
     }
 }
 
