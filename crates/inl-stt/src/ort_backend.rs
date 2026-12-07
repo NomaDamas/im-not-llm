@@ -479,9 +479,12 @@ fn build_session(
         }
         OrtSttProvider::Cpu => {
             builder = builder
+                .with_memory_pattern(false)?
                 .with_inter_threads(1)?
                 .with_config_entry("session.intra_op.allow_spinning", "0")?
-                .with_execution_providers([ort::ep::CPU::default().build()])?;
+                .with_execution_providers([ort::ep::CPU::default()
+                    .with_arena_allocator(false)
+                    .build()])?;
             if let Some(threads) = intra_threads {
                 builder = builder.with_intra_threads(threads)?;
             }
