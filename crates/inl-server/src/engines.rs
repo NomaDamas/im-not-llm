@@ -77,10 +77,29 @@ pub fn detect_kind(args: &EngineArgs) -> Result<EngineKind> {
     })
 }
 
-pub fn default_prefixes(kind: EngineKind) -> (Option<String>, Option<String>) {
+pub fn default_prefixes(kind: EngineKind, model: &str) -> (Option<String>, Option<String>) {
     match kind {
         EngineKind::Sparse => (Some("[Q] ".to_string()), Some("[D] ".to_string())),
-        EngineKind::Dense | EngineKind::Multimodal | EngineKind::Late => (None, None),
+        EngineKind::Dense | EngineKind::Multimodal => {
+            let lower = model.to_ascii_lowercase();
+            if lower.contains("embeddinggemma") {
+                (
+                    Some("task: search result | query: ".to_string()),
+                    Some("title: none | text: ".to_string()),
+                )
+            } else if lower.contains("qwen3-embedding") {
+                (
+                    Some(
+                        "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+                            .to_string(),
+                    ),
+                    None,
+                )
+            } else {
+                (None, None)
+            }
+        }
+        EngineKind::Late => (None, None),
     }
 }
 
@@ -585,5 +604,45 @@ mod tests {
             .unwrap();
             assert_eq!(engine.kind(), EngineKind::Sparse);
         }
+    }
+
+    #[test]
+    fn default_prefixes_returns_canonical_retrieval_prompts_per_model() {
+        assert_eq!(
+            default_prefixes(EngineKind::Dense, "google/embeddinggemma-2"),
+            (
+                Some("task: search result | query: ".to_string()),
+                Some("title: none | text: ".to_string()),
+            )
+        );
+        assert_eq!(
+            default_prefixes(EngineKind::Multimodal, "google/embeddinggemma-2"),
+            (
+                Some("task: search result | query: ".to_string()),
+                Some("title: none | text: ".to_string()),
+            )
+        );
+        assert_eq!(
+            default_prefixes(EngineKind::Dense, "Qwen/Qwen3-Embedding-0.6B"),
+            (
+                Some(
+                    "Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:"
+                        .to_string()
+                ),
+                None,
+            )
+        );
+        assert_eq!(
+            default_prefixes(EngineKind::Sparse, DEFAULT_SPARSE_MODEL),
+            (Some("[Q] ".to_string()), Some("[D] ".to_string()))
+        );
+        assert_eq!(
+            default_prefixes(EngineKind::Dense, "custom/unknown-model"),
+            (None, None)
+        );
+        assert_eq!(
+            default_prefixes(EngineKind::Late, DEFAULT_LATE_MODEL),
+            (None, None)
+        );
     }
 }
