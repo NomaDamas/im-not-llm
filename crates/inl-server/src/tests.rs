@@ -1560,3 +1560,119 @@ async fn a_garbled_remembered_port_is_ignored() {
     assert_ne!(server.health().port, 0);
     server.run_until(async {}).await.unwrap();
 }
+
+#[derive(Default)]
+struct FakeTranscribe {
+    loaded: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl TranscribeEngine for FakeTranscribe {
+    async fn load(&self) -> Result<EngineInfo> {
+        self.loaded.store(true, Ordering::SeqCst);
+        Ok(EngineInfo {
+            model_id: "openai/whisper-base".to_string(),
+            dimension: 0,
+            dtype: "f16".to_string(),
+            device: "metal".to_string(),
+            attention: "metal_sdpa".to_string(),
+            max_length: 448,
+            modalities: vec![Modality::Audio],
+        })
+    }
+
+    async fn transcribe(&self, request: TranscribeRequest) -> Result<TranscribeOutput> {
+        let lang = request.language.unwrap_or_else(|| "ko".to_string());
+        let text = format!("transcribed {} bytes ({lang})", request.audio.len());
+        Ok(TranscribeOutput {
+            text: text.clone(),
+            language: Some(lang),
+            duration: 2.5,
+            segments: vec![inl_core::TranscribeSegment {
+                start: 0.0,
+                end: 2.5,
+                text,
+            }],
+        })
+    }
+
+    async fn unload(&self) -> bool {
+        self.loaded.swap(false, Ordering::SeqCst)
+    }
+
+    fn is_loaded(&self) -> bool {
+        self.loaded.load(Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn transcribe_server_handles_openai_multipart_and_json_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let opts = options(dir.path());
+    let engine = Arc::new(FakeTranscribe::default());
+    let Started::Serving(server) = start_transcribe(engine, opts).await.unwrap() else {
+        panic!("expected fresh transcribe server");
+    };
+    let health = server.health();
+    assert_eq!(health.kind, "transcribe");
+    assert_eq!(health.model_id, "openai/whisper-base");
+    let url = health.url.clone();
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let sig = stop.clone();
+    let task =
+        tokio::spawn(async move { server.run_until(async move { sig.notified().await }).await });
+
+    let client = loopback_client(Duration::from_secs(5)).unwrap();
+
+    let boundary = "----InlTestBoundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/whisper-base\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nko\r\n--{boundary}--\r\n"
+    );
+    let resp = client
+        .post(format!("{url}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let payload: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(payload["text"], "transcribed 8 bytes (ko)");
+    assert_eq!(payload["language"], "ko");
+    assert_eq!(payload["duration"], 2.5);
+    assert_eq!(payload["usage"]["seconds"], 2.5);
+
+    let wrong_model_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n\r\nDATA\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother/model\r\n--{boundary}--\r\n"
+    );
+    let resp = client
+        .post(format!("{url}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(wrong_model_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(b"WAVBYTES");
+    let resp = client
+        .post(format!("{url}/transcribe"))
+        .json(&json!({ "audio": encoded, "language": "en" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let payload: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(payload["text"], "transcribed 8 bytes (en)");
+    assert_eq!(payload["model"], "openai/whisper-base");
+    assert_eq!(payload["segments"].as_array().unwrap().len(), 1);
+
+    stop.notify_one();
+    task.await.unwrap().unwrap();
+}

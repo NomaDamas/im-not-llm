@@ -13,17 +13,18 @@ categories.workspace = true
 
 [features]
 default = ["cli"]
-# The `inl` binary: it names the concrete engine crates. The library alone
-# (`default-features = false`) only needs the engine traits, so a host that
-# brings its own engines (a text-only indexer) does not link the vision stack.
-cli = ["dep:clap", "dep:inl-text", "dep:inl-vision", "dep:inl-ane", "dep:mimalloc", "dep:libmimalloc-sys"]
-cuda = ["inl-core/cuda", "inl-sparse/cuda", "inl-late/cuda", "inl-text?/cuda", "inl-vision?/cuda"]
-cudnn = ["inl-core/cudnn", "inl-sparse/cudnn", "inl-late/cudnn", "inl-text?/cudnn", "inl-vision?/cudnn"]
-accelerate = ["inl-core/accelerate", "inl-sparse/accelerate", "inl-late/accelerate", "inl-text?/accelerate", "inl-vision?/accelerate"]
-mkl = ["inl-core/mkl", "inl-sparse/mkl", "inl-late/mkl", "inl-text?/mkl", "inl-vision?/mkl"]
-ort = ["dep:inl-ort"]
-directml = ["ort", "inl-ort/directml"]
-ort-cuda = ["ort", "inl-ort/cuda"]
+cli = ["dep:clap", "dep:inl-text", "dep:inl-vision", "dep:inl-stt", "dep:inl-ane", "dep:mimalloc", "dep:libmimalloc-sys"]
+cuda = ["inl-core/cuda", "inl-sparse/cuda", "inl-late/cuda", "inl-text?/cuda", "inl-vision?/cuda", "inl-stt?/cuda"]
+cudnn = ["inl-core/cudnn", "inl-sparse/cudnn", "inl-late/cudnn", "inl-text?/cudnn", "inl-vision?/cudnn", "inl-stt?/cudnn"]
+accelerate = ["inl-core/accelerate", "inl-sparse/accelerate", "inl-late/accelerate", "inl-text?/accelerate", "inl-vision?/accelerate", "inl-stt?/accelerate"]
+mkl = ["inl-core/mkl", "inl-sparse/mkl", "inl-late/mkl", "inl-text?/mkl", "inl-vision?/mkl", "inl-stt?/mkl"]
+ort = ["dep:inl-ort", "inl-stt?/ort"]
+directml = ["ort", "inl-ort/directml", "inl-stt?/directml"]
+ort-cuda = ["ort", "inl-ort/cuda", "inl-stt?/ort-cuda"]
+coreml = ["ort", "inl-stt?/coreml"]
+rocm = ["ort", "inl-stt?/rocm"]
+openvino = ["ort", "inl-stt?/openvino"]
+webgpu = ["ort", "inl-stt?/webgpu"]
 
 [dependencies]
 inl-core.workspace = true
@@ -31,6 +32,7 @@ inl-text = { workspace = true, optional = true }
 inl-late.workspace = true
 inl-sparse.workspace = true
 inl-vision = { workspace = true, optional = true }
+inl-stt = { workspace = true, optional = true }
 inl-ane = { workspace = true, optional = true }
 inl-ort = { workspace = true, optional = true }
 async-trait.workspace = true

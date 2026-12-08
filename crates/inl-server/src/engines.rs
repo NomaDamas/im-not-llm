@@ -8,6 +8,7 @@ pub const DEFAULT_DENSE_MODEL: &str = "Qwen/Qwen3-Embedding-0.6B";
 pub const DEFAULT_SPARSE_MODEL: &str = "nlpai-lab/KURE-Sparse-nano";
 pub const DEFAULT_MULTIMODAL_MODEL: &str = "google/embeddinggemma-2";
 pub const DEFAULT_LATE_MODEL: &str = inl_late::DEFAULT_MODEL_ID;
+pub const DEFAULT_TRANSCRIBE_MODEL: &str = inl_stt::DEFAULT_STT_MODEL;
 
 #[derive(Debug, Clone, Default)]
 pub struct EngineArgs {
@@ -38,6 +39,7 @@ impl EngineArgs {
                 EngineKind::Sparse => Some(inl_sparse::SparseOptions::default().max_length),
                 EngineKind::Multimodal => Some(inl_vision::MultimodalOptions::default().max_length),
                 EngineKind::Late => inl_late::LateOptions::default().max_length,
+                EngineKind::Transcribe => Some(inl_stt::native::DEFAULT_MAX_TOKENS_PER_CHUNK),
             },
             kind,
         })
@@ -50,6 +52,7 @@ pub fn default_model(kind: EngineKind) -> &'static str {
         EngineKind::Sparse => DEFAULT_SPARSE_MODEL,
         EngineKind::Multimodal => DEFAULT_MULTIMODAL_MODEL,
         EngineKind::Late => DEFAULT_LATE_MODEL,
+        EngineKind::Transcribe => DEFAULT_TRANSCRIBE_MODEL,
     }
 }
 
@@ -72,6 +75,8 @@ pub fn detect_kind(args: &EngineArgs) -> Result<EngineKind> {
         EngineKind::Sparse
     } else if model_type == inl_late::qwen3_5::MODEL_TYPE {
         EngineKind::Late
+    } else if model_type == inl_stt::config::MODEL_TYPE {
+        EngineKind::Transcribe
     } else {
         EngineKind::Dense
     })
@@ -80,13 +85,16 @@ pub fn detect_kind(args: &EngineArgs) -> Result<EngineKind> {
 pub fn default_prefixes(kind: EngineKind) -> (Option<String>, Option<String>) {
     match kind {
         EngineKind::Sparse => (Some("[Q] ".to_string()), Some("[D] ".to_string())),
-        EngineKind::Dense | EngineKind::Multimodal | EngineKind::Late => (None, None),
+        EngineKind::Dense | EngineKind::Multimodal | EngineKind::Late | EngineKind::Transcribe => {
+            (None, None)
+        }
     }
 }
 
 pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     let model = args.model_or_default(kind);
-    if effective_device(kind, args).as_deref() == Some(ANE_DEVICE) {
+    if kind != EngineKind::Transcribe && effective_device(kind, args).as_deref() == Some(ANE_DEVICE)
+    {
         return build_ane(kind, model, args);
     }
     if args.audio_package.is_some() {
@@ -162,6 +170,57 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
             };
             Ok(Engine::late(Arc::new(inl_late::LateEncoder::new(options)?)))
         }
+        EngineKind::Transcribe => {
+            let dev_lower = args
+                .device
+                .as_deref()
+                .map(|d| d.trim().to_ascii_lowercase());
+            let wants_ort = matches!(
+                dev_lower.as_deref(),
+                Some(ORT_DEVICE)
+                    | Some(DIRECTML_DEVICE)
+                    | Some("dml")
+                    | Some("rocm")
+                    | Some("amd")
+                    | Some("coreml")
+                    | Some("ane")
+                    | Some("openvino")
+                    | Some("igpu")
+                    | Some("webgpu")
+                    | Some("ort-cuda")
+                    | Some("ort-cpu")
+            );
+            #[cfg(feature = "ort")]
+            if wants_ort {
+                let options = inl_stt::OrtSttOptions {
+                    id: model,
+                    device: inl_stt::OrtSttDevice::parse(args.device.as_deref())?,
+                    precision: inl_stt::OrtSttPrecision::parse(args.dtype.as_deref())?,
+                    cache_dir: args.cache_dir.clone(),
+                    ..inl_stt::OrtSttOptions::default()
+                };
+                return Ok(Engine::transcribe(Arc::new(
+                    inl_stt::OrtWhisperTranscriber::new(options)?,
+                )));
+            }
+            #[cfg(not(feature = "ort"))]
+            if wants_ort {
+                return Err(InlError::Config(format!(
+                    "--device {} for --transcribe requires building inl-server with the `ort` feature",
+                    args.device.as_deref().unwrap_or(ORT_DEVICE)
+                )));
+            }
+            let options = inl_stt::SttOptions {
+                id: model,
+                device: DeviceSpec::parse(args.device.as_deref())?,
+                dtype: DtypeSpec::parse(args.dtype.as_deref())?,
+                cache_dir: args.cache_dir.clone(),
+                ..inl_stt::SttOptions::default()
+            };
+            Ok(Engine::transcribe(Arc::new(
+                inl_stt::WhisperTranscriber::new(options)?,
+            )))
+        }
     }
 }
 
@@ -209,7 +268,7 @@ fn ane_by_default(kind: EngineKind, model: &str, args: &EngineArgs) -> bool {
             && match kind {
                 EngineKind::Dense => !package.family.is_sparse(),
                 EngineKind::Sparse => package.family.is_sparse(),
-                EngineKind::Multimodal | EngineKind::Late => false,
+                EngineKind::Multimodal | EngineKind::Late | EngineKind::Transcribe => false,
             }
     })
 }
@@ -307,6 +366,10 @@ mod tests {
         assert_eq!(
             kind_of_config(r#"{"model_type":"embedding_gemma2"}"#),
             EngineKind::Dense
+        );
+        assert_eq!(
+            kind_of_config(r#"{"model_type":"whisper"}"#),
+            EngineKind::Transcribe
         );
     }
 
