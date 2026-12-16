@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 
 DEFAULT_MODEL = "nlpai-lab/KURE-Sparse-nano"
+DEFAULT_DECODER_CHUNK_TOKENS = 64
 NEG = -1.0e4
 
 CHECK_TEXTS = [
@@ -47,23 +48,70 @@ def pooling_dir(snapshot: Path) -> Path:
     raise SystemExit("modules.json has no SPLADE pooling module")
 
 
-def build_wrapper(snapshot: Path):
+def build_wrapper(snapshot: Path, decoder_chunk_tokens: int = DEFAULT_DECODER_CHUNK_TOKENS):
     import torch
     from transformers import AutoModelForMaskedLM
 
+    @torch.jit.script
+    def chunked_decoder_max(
+        h: torch.Tensor,
+        pool_mask: torch.Tensor,
+        weight_t: torch.Tensor,
+        bias: torch.Tensor,
+        chunk_tokens: int,
+    ) -> torch.Tensor:
+        b = h.shape[0]
+        s = h.shape[1]
+        v = weight_t.shape[1]
+        step = chunk_tokens // b
+        if step < 1:
+            step = 1
+        neg = torch.tensor(-1.0e4, dtype=h.dtype, device=h.device)
+        acc = torch.full((b, v), -1.0e4, dtype=h.dtype, device=h.device)
+        pos = 0
+        while pos < s:
+            end = pos + step
+            if end > s:
+                end = s
+            h_slice = h[:, pos:end, :]
+            m_slice = pool_mask[:, pos:end]
+            proj = torch.matmul(h_slice, weight_t)
+            proj = torch.where(m_slice.unsqueeze(-1) == 0, neg, proj)
+            slice_max = proj.max(dim=1).values
+            acc = torch.maximum(acc, slice_max)
+            pos = end
+        has_any = (pool_mask != 0).any(dim=1, keepdim=True)
+        return torch.where(has_any, acc + bias, neg).float()
+
     class SpladeMaxLogits(torch.nn.Module):
-        def __init__(self, mlm):
+        def __init__(self, mlm, chunk_tokens: int):
             super().__init__()
             self.mlm = mlm
+            self.chunk_tokens = chunk_tokens
+            if chunk_tokens > 0:
+                self.register_buffer("decoder_weight_t", mlm.decoder.weight.detach().t().contiguous())
+                if mlm.decoder.bias is not None:
+                    self.register_buffer("decoder_bias", mlm.decoder.bias.detach().contiguous())
+                else:
+                    self.register_buffer(
+                        "decoder_bias",
+                        torch.zeros(mlm.decoder.weight.shape[0], dtype=torch.float32),
+                    )
 
         def forward(self, input_ids, attention_mask, pool_mask):
+            if self.chunk_tokens > 0:
+                hidden = self.mlm.model(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
+                h = self.mlm.head(hidden)
+                return chunked_decoder_max(
+                    h, pool_mask, self.decoder_weight_t, self.decoder_bias, self.chunk_tokens
+                )
             logits = self.mlm(input_ids=input_ids, attention_mask=attention_mask).logits
             logits = logits.masked_fill(pool_mask.unsqueeze(-1) == 0, NEG)
             return logits.max(dim=1).values.float()
 
     mlm = AutoModelForMaskedLM.from_pretrained(snapshot, dtype=torch.float32, attn_implementation="eager")
     mlm.eval()
-    return SpladeMaxLogits(mlm)
+    return SpladeMaxLogits(mlm, decoder_chunk_tokens)
 
 
 def export_fp32(wrapper, path: Path) -> None:
@@ -91,22 +139,39 @@ def export_fp32(wrapper, path: Path) -> None:
 
 def to_fp16(src: Path, dst: Path) -> None:
     import onnx
-    from onnxruntime.transformers.float16 import convert_float_to_float16
+    from onnxruntime.transformers.float16 import DEFAULT_OP_BLOCK_LIST, convert_float_to_float16
 
     model = onnx.load(str(src), load_external_data=True)
-    converted = convert_float_to_float16(model, keep_io_types=True, disable_shape_infer=True)
+    block_list = [op for op in DEFAULT_OP_BLOCK_LIST if op not in ("Max", "Min")]
+    converted = convert_float_to_float16(
+        model, keep_io_types=True, disable_shape_infer=True, op_block_list=block_list
+    )
     del converted.graph.value_info[:]
     out_names = {o.name for o in converted.graph.output}
-    for node in converted.graph.node:
-        if node.op_type == "Cast" and not (set(node.output) & out_names):
+
+    def rewrite_casts(graph) -> None:
+        for node in graph.node:
+            if node.op_type == "Cast" and not (set(node.output) & out_names):
+                for attr in node.attribute:
+                    if attr.name == "to" and attr.i == 1:
+                        attr.i = 10
             for attr in node.attribute:
-                if attr.name == "to" and attr.i == 1:
-                    attr.i = 10
+                if attr.g.ByteSize() > 0:
+                    rewrite_casts(attr.g)
+
+    rewrite_casts(converted.graph)
     onnx.save(converted, str(dst), save_as_external_data=False)
 
 
-def _out_width(graph, node) -> int:
-    inits = {i.name: i for i in graph.initializer}
+def _iter_graphs(graph):
+    yield graph
+    for node in graph.node:
+        for attr in node.attribute:
+            if attr.g.ByteSize() > 0:
+                yield from _iter_graphs(attr.g)
+
+
+def _out_width(inits, node) -> int:
     width = 0
     for name in node.input:
         if name in inits:
@@ -114,11 +179,70 @@ def _out_width(graph, node) -> int:
     return width
 
 
+def _find_decoder_location(graph):
+    inits = {i.name: i for i in graph.initializer}
+    candidates = []
+    for sub in _iter_graphs(graph):
+        for node in sub.node:
+            if node.op_type in ("MatMul", "Gemm"):
+                candidates.append((_out_width(inits, node), sub, node))
+    _, owner, node = max(candidates, key=lambda item: item[0])
+    return owner, node
+
+
 def _find_decoder_node(graph):
-    return max(
-        (n for n in graph.node if n.op_type in ("MatMul", "Gemm")),
-        key=lambda n: _out_width(graph, n),
-    )
+    return _find_decoder_location(graph)[1]
+
+
+def _quantize_decoder_int8(model, per_channel: bool):
+    from onnx import TensorProto, helper, numpy_helper
+
+    outer = model.graph
+    outer_inits = {i.name: i for i in outer.initializer}
+    owner, target = _find_decoder_location(outer)
+    if target.op_type != "MatMul" or len(target.input) < 2:
+        return model
+    w_name = target.input[1]
+    if w_name not in outer_inits or outer_inits[w_name].data_type != TensorProto.FLOAT:
+        return model
+    arr = numpy_helper.to_array(outer_inits[w_name]).astype(np.float32)
+    if per_channel:
+        scale = np.maximum(np.max(np.abs(arr), axis=0) / 127.0, 1e-8).astype(np.float32)
+        quantized = np.clip(np.round(arr / scale[None, :]), -127, 127).astype(np.int8)
+        zp = np.zeros(scale.shape, dtype=np.int8)
+    else:
+        scale = np.array(max(float(np.max(np.abs(arr))) / 127.0, 1e-8), dtype=np.float32)
+        quantized = np.clip(np.round(arr / scale), -127, 127).astype(np.int8)
+        zp = np.array(0, dtype=np.int8)
+    q_name = w_name + "_quantized"
+    s_name = w_name + "_scale"
+    zp_name = w_name + "_zero_point"
+    for idx, existing in enumerate(outer.initializer):
+        if existing.name == w_name:
+            outer.initializer[idx].CopyFrom(numpy_helper.from_array(quantized, name=q_name))
+            break
+    outer.initializer.append(numpy_helper.from_array(scale, name=s_name))
+    outer.initializer.append(numpy_helper.from_array(zp, name=zp_name))
+    a_name = target.input[0]
+    out_name = target.output[0]
+    a_q = a_name + "_quantized"
+    a_s = a_name + "_scale"
+    a_zp = a_name + "_zero_point"
+    mm_i32 = out_name + "_i32"
+    mm_f32 = out_name + "_f32"
+    comb_s = out_name + "_comb_scale"
+    new_nodes = [
+        helper.make_node("DynamicQuantizeLinear", [a_name], [a_q, a_s, a_zp], name=target.name + "_dql"),
+        helper.make_node("MatMulInteger", [a_q, q_name, a_zp, zp_name], [mm_i32], name=target.name + "_mmi"),
+        helper.make_node("Cast", [mm_i32], [mm_f32], to=TensorProto.FLOAT, name=target.name + "_cast"),
+        helper.make_node("Mul", [a_s, s_name], [comb_s], name=target.name + "_scale_mul"),
+        helper.make_node("Mul", [mm_f32, comb_s], [out_name], name=target.name + "_out_mul"),
+    ]
+    idx = list(owner.node).index(target)
+    del owner.node[idx]
+    for offset, node in enumerate(new_nodes):
+        owner.node.insert(idx + offset, node)
+    return model
 
 
 def _quantize_embedding_gather_int8(model):
@@ -217,6 +341,8 @@ def to_int8(src: Path, dst: Path, keep_decoder_fp16: bool, per_channel: bool) ->
         nodes_to_exclude=exclude,
     )
     model = onnx.load(str(dst), load_external_data=True)
+    if not keep_decoder_fp16:
+        model = _quantize_decoder_int8(model, per_channel=per_channel)
     model = _quantize_embedding_gather_int8(model)
     if keep_decoder_fp16:
         model = _compress_decoder_fp16(model)
@@ -231,11 +357,15 @@ def to_nbits(src: Path, dst: Path, bits: int, block_size: int, keep_decoder_fp16
     )
 
     model = onnx.load(str(src), load_external_data=True)
-    exclude = [_find_decoder_node(model.graph).name] if keep_decoder_fp16 else []
+    use_int8_decoder = bits == 8 and not keep_decoder_fp16
+    exclude = [_find_decoder_node(model.graph).name] if (keep_decoder_fp16 or use_int8_decoder) else []
     cfg = DefaultWeightOnlyQuantConfig(block_size=block_size, is_symmetric=True, bits=bits)
     quantizer = MatMulNBitsQuantizer(model, nodes_to_exclude=exclude, algo_config=cfg)
     quantizer.process()
-    out_model = _quantize_embedding_gather_int8(quantizer.model.model)
+    out_model = quantizer.model.model
+    if use_int8_decoder:
+        out_model = _quantize_decoder_int8(out_model, per_channel=True)
+    out_model = _quantize_embedding_gather_int8(out_model)
     if keep_decoder_fp16:
         out_model = _compress_decoder_fp16(out_model)
     onnx.save(out_model, str(dst), save_as_external_data=False)
@@ -308,6 +438,7 @@ def main() -> int:
     parser.add_argument("--precisions", default="fp32,fp16,int8")
     parser.add_argument("--keep-decoder-fp16", action="store_true")
     parser.add_argument("--per-channel", action="store_true")
+    parser.add_argument("--decoder-chunk-tokens", type=int, default=DEFAULT_DECODER_CHUNK_TOKENS)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--skip-check", action="store_true")
     args = parser.parse_args()
@@ -322,7 +453,7 @@ def main() -> int:
         shutil.copyfile(snapshot / name, args.out / name)
 
     fp32 = args.out / "model.fp32.onnx"
-    wrapper = build_wrapper(snapshot)
+    wrapper = build_wrapper(snapshot, decoder_chunk_tokens=args.decoder_chunk_tokens)
     export_fp32(wrapper, fp32)
     print(f"wrote {fp32} ({fp32.stat().st_size / 1e6:.1f} MB)")
     if "fp16" in want:

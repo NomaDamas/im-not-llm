@@ -195,15 +195,28 @@ async fn run_dense(
     (q_vecs, p_vecs, load_ms, q_ms, chunks_per_s)
 }
 
+struct SparseRun {
+    q_vecs: Vec<SparseVector>,
+    p_vecs: Vec<SparseVector>,
+    load_ms: f64,
+    q_ms: f64,
+    chunks_per_s: f64,
+    load_peak_rss_mb: f64,
+    load_rss_mb: f64,
+    query_peak_rss_mb: f64,
+}
+
 async fn run_sparse(
     engine: &dyn SparseEngine,
     queries: &[String],
     passages: &[String],
-) -> (Vec<SparseVector>, Vec<SparseVector>, f64, f64, f64) {
+) -> SparseRun {
     let q_in: Vec<String> = queries.iter().map(|q| format!("[Q] {q}")).collect();
     let p_in: Vec<String> = passages.iter().map(|p| format!("[D] {p}")).collect();
     let t_load = Instant::now();
     engine.load().await.unwrap();
+    let load_peak_rss_mb = peak_rss_mb();
+    let load_rss_mb = current_rss_mb();
     let _ = engine.encode(vec![q_in[0].clone()]).await.unwrap();
     let load_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
@@ -213,12 +226,22 @@ async fn run_sparse(
         q_vecs.push(engine.encode(vec![q.clone()]).await.unwrap().remove(0));
     }
     let q_ms = t_q.elapsed().as_secs_f64() * 1e3 / q_in.len() as f64;
+    let query_peak_rss_mb = peak_rss_mb();
 
     let t_p = Instant::now();
     let p_vecs = engine.encode(p_in).await.unwrap();
     let p_sec = t_p.elapsed().as_secs_f64();
     let chunks_per_s = passages.len() as f64 / p_sec;
-    (q_vecs, p_vecs, load_ms, q_ms, chunks_per_s)
+    SparseRun {
+        q_vecs,
+        p_vecs,
+        load_ms,
+        q_ms,
+        chunks_per_s,
+        load_peak_rss_mb,
+        load_rss_mb,
+        query_peak_rss_mb,
+    }
 }
 
 fn main() {
@@ -226,6 +249,7 @@ fn main() {
     let mut engine_name = String::new();
     let mut model_dir = String::new();
     let mut threads: Option<usize> = Some(4);
+    let mut max_batch_tokens: Option<usize> = None;
     let mut write_ref: Option<String> = None;
     let mut read_ref: Option<String> = None;
     while let Some(flag) = args.next() {
@@ -237,6 +261,7 @@ fn main() {
             "--engine" => engine_name = val(),
             "--model-dir" => model_dir = val(),
             "--threads" => threads = Some(val().parse().unwrap()),
+            "--max-batch-tokens" => max_batch_tokens = Some(val().parse().unwrap()),
             "--write-ref" => write_ref = Some(val()),
             "--ref" => read_ref = Some(val()),
             other => panic!("unknown flag {other}"),
@@ -436,7 +461,7 @@ fn main() {
     if engine_name.starts_with("splade-") {
         let queries: Vec<String> = QUERIES.iter().map(|s| s.to_string()).collect();
         let passages: Vec<String> = PASSAGES.iter().map(|s| s.to_string()).collect();
-        let (q_vecs, p_vecs, load_ms, q_ms, chunks_per_s) = rt.block_on(async {
+        let run = rt.block_on(async {
             match engine_name.as_str() {
                 "splade-candle-metal-f32" => {
                     let e = SparseEncoder::new(SparseOptions {
@@ -474,12 +499,16 @@ fn main() {
                         .with_device(OrtDevice::Cpu)
                         .with_precision(prec);
                     opts.intra_threads = threads;
+                    if let Some(tokens) = max_batch_tokens {
+                        opts = opts.with_max_batch_tokens(tokens);
+                    }
                     let e = OrtSparseEncoder::new(opts).unwrap();
                     run_sparse(&e, &queries, &passages).await
                 }
                 other => panic!("unknown splade engine {other}"),
             }
         });
+        let (q_vecs, p_vecs) = (run.q_vecs, run.p_vecs);
         let ser = |vecs: &[SparseVector]| -> Vec<(Vec<u32>, Vec<f32>)> {
             vecs.iter()
                 .map(|v| (v.indices().to_vec(), v.values().to_vec()))
@@ -541,9 +570,12 @@ fn main() {
             "{}",
             serde_json::json!({
                 "engine": engine_name,
-                "load_ms": load_ms,
-                "query_ms": q_ms,
-                "passage_chunks_per_s": chunks_per_s,
+                "load_ms": run.load_ms,
+                "query_ms": run.q_ms,
+                "passage_chunks_per_s": run.chunks_per_s,
+                "load_peak_rss_mb": run.load_peak_rss_mb,
+                "load_rss_mb": run.load_rss_mb,
+                "query_peak_rss_mb": run.query_peak_rss_mb,
                 "peak_rss_mb": peak_rss_mb(),
                 "current_rss_mb": current_rss_mb(),
                 "mean_cosine_vs_ref": metrics.map(|m| m.0),

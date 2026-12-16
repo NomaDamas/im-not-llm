@@ -103,6 +103,17 @@ pub struct OrtSparseOptions {
 }
 
 pub const DEFAULT_ORT_MAX_BATCH_TOKENS: usize = 1024;
+pub const DEFAULT_ORT_CPU_MAX_BATCH_TOKENS: usize = 256;
+
+pub(crate) fn effective_max_batch_tokens(configured: usize, provider: Provider) -> usize {
+    if configured != DEFAULT_ORT_MAX_BATCH_TOKENS {
+        return configured;
+    }
+    match provider {
+        Provider::Cpu => DEFAULT_ORT_CPU_MAX_BATCH_TOKENS,
+        Provider::Cuda | Provider::DirectMl => DEFAULT_ORT_MAX_BATCH_TOKENS,
+    }
+}
 
 impl Default for OrtSparseOptions {
     fn default() -> Self {
@@ -514,5 +525,24 @@ mod tests {
         assert_eq!(OrtPrecision::Q4F16.file_name(), Some("model.q4f16.onnx"));
         assert_eq!(OrtPrecision::Fp32.file_name(), Some("model.fp32.onnx"));
         assert_eq!(OrtPrecision::Auto.file_name(), None);
+    }
+
+    #[test]
+    fn cpu_default_max_batch_tokens_is_capped_while_gpu_and_explicit_overrides_stay_intact() {
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::Cpu),
+            DEFAULT_ORT_CPU_MAX_BATCH_TOKENS
+        );
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::Cuda),
+            DEFAULT_ORT_MAX_BATCH_TOKENS
+        );
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::DirectMl),
+            DEFAULT_ORT_MAX_BATCH_TOKENS
+        );
+        assert_eq!(effective_max_batch_tokens(512, Provider::Cpu), 512);
+        assert_eq!(effective_max_batch_tokens(2048, Provider::Cpu), 2048);
+        assert_eq!(effective_max_batch_tokens(128, Provider::Cuda), 128);
     }
 }
