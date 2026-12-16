@@ -18,10 +18,10 @@ use inl_core::{device::DeviceSpec, InlError, Result};
 use inl_server::{
     idle_timeout_from_seconds, parse_loopback_host, Daemon, DaemonClient, EngineKind, ServeOptions,
     StopReason, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_INPUTS, DEFAULT_MAX_REQUEST_BYTES,
+    DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 #[derive(Parser)]
 #[command(
@@ -43,7 +43,7 @@ enum Commands {
     /// Ask a running server to drain and exit
     Stop(DiscoverArgs),
     /// Release a running server's weights without stopping it
-    Unload(DiscoverArgs),
+    Unload(UnloadArgs),
     /// List cpu/metal/cuda availability for this build
     Devices,
 }
@@ -62,6 +62,12 @@ struct ServeArgs {
     /// the model. The default, 0, serves until `inl stop` or a signal.
     #[arg(long, default_value_t = DEFAULT_IDLE_TIMEOUT_SECONDS)]
     idle_timeout: u64,
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS,
+        help = "Seconds without a media request before unloading vision/audio towers (0 disables)."
+    )]
+    media_idle_timeout: u64,
     /// Most inputs accepted in one request (larger requests get 413).
     #[arg(long, default_value_t = DEFAULT_MAX_INPUTS)]
     max_inputs: usize,
@@ -130,6 +136,17 @@ impl ServeArgs {
             audio_package: self.audio_package.clone(),
         }
     }
+}
+
+#[derive(Args)]
+struct UnloadArgs {
+    #[command(flatten)]
+    discover: DiscoverArgs,
+    #[arg(
+        long,
+        help = "Release only non-text media towers (vision/audio) and keep the text tower loaded."
+    )]
+    media: bool,
 }
 
 #[derive(Args)]
@@ -278,6 +295,7 @@ async fn serve(args: ServeArgs) -> Result<ExitCode> {
         host,
         port: args.port,
         idle_timeout: idle_timeout_from_seconds(args.idle_timeout),
+        media_idle_timeout: idle_timeout_from_seconds(args.media_idle_timeout),
         max_inputs: args.max_inputs.max(1),
         max_request_bytes: args.max_request_bytes.max(1),
         state_dir: args
@@ -346,11 +364,24 @@ async fn stop(args: DiscoverArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn unload(args: DiscoverArgs) -> Result<ExitCode> {
-    let Some(client) = args.client().await? else {
+async fn unload(args: UnloadArgs) -> Result<ExitCode> {
+    let Some(client) = args.discover.client().await? else {
         eprintln!("{NO_SERVER}");
         return Ok(ExitCode::FAILURE);
     };
+    if args.media {
+        let unloaded = client.unload_media().await?;
+        println!(
+            "unload-media: {} ({})",
+            if unloaded {
+                "released media towers"
+            } else {
+                "no media towers were loaded"
+            },
+            client.url()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     let unloaded = client.unload().await?;
     println!(
         "unload: {} model ({})",

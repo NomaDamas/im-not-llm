@@ -104,6 +104,19 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
     }
     match kind {
         EngineKind::Dense => {
+            #[cfg(feature = "ort")]
+            if let Some(options) = ort_gemma2_options(model.clone(), args, false)? {
+                let embedder = inl_ort::OrtDenseEmbedder::new(options)?;
+                return Ok(Engine::dense(Arc::new(embedder)));
+            }
+            #[cfg(not(feature = "ort"))]
+            if wants_ort_gemma2(&model, args) {
+                return Err(InlError::Config(format!(
+                    "--device {} / --dtype {} requires building inl-server with the `ort` feature",
+                    args.device.as_deref().unwrap_or("auto"),
+                    args.dtype.as_deref().unwrap_or("auto")
+                )));
+            }
             let options = inl_text::TextOptions {
                 id: model,
                 device: DeviceSpec::parse(args.device.as_deref())?,
@@ -144,6 +157,19 @@ pub fn build(kind: EngineKind, args: &EngineArgs) -> Result<Engine> {
             Ok(Engine::sparse(Arc::new(encoder)))
         }
         EngineKind::Multimodal => {
+            #[cfg(feature = "ort")]
+            if let Some(options) = ort_gemma2_options(model.clone(), args, true)? {
+                let embedder = inl_ort::OrtMultimodalEmbedder::new(options)?;
+                return Ok(Engine::multimodal(Arc::new(embedder)));
+            }
+            #[cfg(not(feature = "ort"))]
+            if wants_ort_gemma2(&model, args) {
+                return Err(InlError::Config(format!(
+                    "--device {} / --dtype {} requires building inl-server with the `ort` feature",
+                    args.device.as_deref().unwrap_or("auto"),
+                    args.dtype.as_deref().unwrap_or("auto")
+                )));
+            }
             let options = inl_vision::MultimodalOptions {
                 id: model,
                 device: DeviceSpec::parse(args.device.as_deref())?,
@@ -229,6 +255,84 @@ pub const ANE_DEVICE: &str = "ane";
 pub const ORT_DEVICE: &str = "ort";
 pub const DIRECTML_DEVICE: &str = "directml";
 
+fn is_quantized_dtype_str(dtype: Option<&str>) -> bool {
+    matches!(
+        dtype.map(|d| d.trim().to_ascii_lowercase()).as_deref(),
+        Some("q4")
+            | Some("int4")
+            | Some("i4")
+            | Some("q4f16")
+            | Some("int4f16")
+            | Some("int8")
+            | Some("i8")
+            | Some("q8")
+    )
+}
+
+#[cfg(not(feature = "ort"))]
+fn wants_ort_gemma2(model: &str, args: &EngineArgs) -> bool {
+    let explicit_ort = matches!(
+        args.device
+            .as_deref()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some(ORT_DEVICE) | Some("ort-cpu") | Some("ort-cuda") | Some(DIRECTML_DEVICE) | Some("dml")
+    );
+    let quantized_eg2 = model.to_ascii_lowercase().contains("embeddinggemma-2")
+        && is_quantized_dtype_str(args.dtype.as_deref());
+    explicit_ort || quantized_eg2
+}
+
+#[cfg(feature = "ort")]
+fn ort_gemma2_options(
+    model: String,
+    args: &EngineArgs,
+    multimodal: bool,
+) -> Result<Option<inl_ort::OrtGemma2Options>> {
+    let dev_lower = args
+        .device
+        .as_deref()
+        .map(|d| d.trim().to_ascii_lowercase());
+    let explicit_device = match dev_lower.as_deref() {
+        Some(ORT_DEVICE) | Some("ort-cpu") => Some(inl_ort::OrtDevice::Cpu),
+        Some("ort-cuda") => Some(inl_ort::OrtDevice::Cuda),
+        Some(DIRECTML_DEVICE) | Some("dml") => Some(inl_ort::OrtDevice::DirectMl),
+        _ => None,
+    };
+    let quantized_eg2 = inl_ort::is_gemma2_ort_model(&model)
+        && is_quantized_dtype_str(args.dtype.as_deref())
+        && matches!(dev_lower.as_deref(), None | Some("auto") | Some("cpu"));
+    let device = match explicit_device {
+        Some(device) => device,
+        None if quantized_eg2 => inl_ort::OrtDevice::Cpu,
+        None => return Ok(None),
+    };
+    let precision = inl_ort::OrtPrecision::parse(args.dtype.as_deref())?;
+    let modalities = if multimodal {
+        args.modalities
+            .as_deref()
+            .map(inl_core::Modality::parse_list)
+            .transpose()?
+    } else {
+        None
+    };
+    let options = inl_ort::OrtGemma2Options {
+        id: model,
+        device,
+        precision,
+        modalities,
+        cache_dir: args.cache_dir.clone(),
+        ..inl_ort::OrtGemma2Options::default()
+    };
+    options.validate()?;
+    inl_ort::plan_gemma2_with_availability(
+        device,
+        precision,
+        inl_ort::ProviderAvailability::default(),
+    )?;
+    Ok(Some(options))
+}
+
 #[cfg(feature = "ort")]
 fn ort_sparse_options(
     model: String,
@@ -240,11 +344,13 @@ fn ort_sparse_options(
         .map(|d| d.trim().to_ascii_lowercase())
         .as_deref()
     {
-        Some(ORT_DEVICE) => inl_ort::OrtDevice::Cpu,
+        Some(ORT_DEVICE) | Some("ort-cpu") => inl_ort::OrtDevice::Cpu,
+        Some("ort-cuda") => inl_ort::OrtDevice::Cuda,
         Some(DIRECTML_DEVICE) | Some("dml") => inl_ort::OrtDevice::DirectMl,
         _ => return Ok(None),
     };
     let precision = inl_ort::OrtPrecision::parse(args.dtype.as_deref())?;
+    inl_ort::plan_with_availability(device, precision, inl_ort::ProviderAvailability::default())?;
     Ok(Some(inl_ort::OrtSparseOptions {
         id: model,
         device,
@@ -648,5 +754,48 @@ mod tests {
             .unwrap();
             assert_eq!(engine.kind(), EngineKind::Sparse);
         }
+    }
+
+    #[cfg(feature = "ort")]
+    #[test]
+    fn ort_and_quantized_dtypes_route_gemma2_dense_and_multimodal() {
+        let q4_dense = ort_gemma2_options(
+            "google/embeddinggemma-2".into(),
+            &EngineArgs {
+                dtype: Some("q4".into()),
+                ..EngineArgs::default()
+            },
+            false,
+        )
+        .unwrap()
+        .expect("q4 on EG2 routes to ORT");
+        assert_eq!(q4_dense.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(q4_dense.precision, inl_ort::OrtPrecision::Q4);
+
+        let int8_mm = ort_gemma2_options(
+            "google/embeddinggemma-2".into(),
+            &EngineArgs {
+                device: Some("ort".into()),
+                dtype: Some("int8".into()),
+                ..EngineArgs::default()
+            },
+            true,
+        )
+        .unwrap()
+        .expect("ort int8 multimodal routes to ORT");
+        assert_eq!(int8_mm.device, inl_ort::OrtDevice::Cpu);
+        assert_eq!(int8_mm.precision, inl_ort::OrtPrecision::Int8);
+
+        let engine = build(
+            EngineKind::Multimodal,
+            &EngineArgs {
+                model: Some("google/embeddinggemma-2".into()),
+                device: Some("ort".into()),
+                dtype: Some("q4".into()),
+                ..EngineArgs::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(engine.kind(), EngineKind::Multimodal);
     }
 }

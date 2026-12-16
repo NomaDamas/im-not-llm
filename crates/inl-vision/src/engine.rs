@@ -13,6 +13,7 @@ use inl_core::device::{
 use inl_core::engine::{EngineInfo, Modality, MultimodalEngine, MultimodalInput};
 use inl_core::hub::ModelSource;
 use inl_core::{InlError, Result};
+use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokenizers::Tokenizer;
@@ -155,6 +156,11 @@ impl MultimodalOptions {
         if self.video_fps.is_nan() || self.video_fps <= 0.0 {
             return Err(InlError::Config("video_fps must be positive".to_string()));
         }
+        if self.vision_attention_tile == Some(0) {
+            return Err(InlError::Config(
+                "vision attention tile must be positive".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -226,8 +232,11 @@ impl SpecialTokens {
 
 struct Loaded {
     text: inl_text::Gemma2Embedder,
-    vision: Option<VisionTower>,
-    audio: Option<AudioTower>,
+    source: ModelSource,
+    vision_config: Option<VisionConfig>,
+    audio_config: Option<AudioConfig>,
+    vision: Mutex<Option<VisionTower>>,
+    audio: Mutex<Option<AudioTower>>,
     tokenizer: Tokenizer,
     tokens: SpecialTokens,
     device: Device,
@@ -289,44 +298,33 @@ impl Loaded {
             _ => None,
         };
         let wants_vision = wants(Modality::Image) || wants(Modality::Video);
-        let mut vision = None;
-        let mut audio = None;
-        if wants_vision || audio_config.is_some() {
-            let weights = source.weight_files()?;
-            // SAFETY: the safetensors files are not modified while the model is loaded.
-            let vb = unsafe { VarBuilder::from_mmaped_safetensors(&weights, dtype, &device) }
-                .map_err(|e| InlError::Inference(format!("media weight load failed: {e}")))?;
-            if wants_vision {
-                let config = VisionConfig::parse(&config_bytes)?;
-                let mut tower = VisionTower::new(config, text_hidden, vb.clone())
-                    .map_err(|e| InlError::Inference(format!("vision build failed: {e}")))?
-                    .with_attention(options.attention)?;
-                if let Some(tile) = options.vision_attention_tile {
-                    tower = tower.with_attention_tile(tile)?;
-                }
-                vision = Some(tower);
-            }
-            if let Some(config) = audio_config {
-                audio = Some(
-                    AudioTower::new(config, text_hidden, vb)
-                        .map_err(|e| InlError::Inference(format!("audio build failed: {e}")))?,
-                );
-            }
-        }
+        let vision_config = if wants_vision {
+            Some(VisionConfig::parse(&config_bytes)?)
+        } else {
+            None
+        };
+        let vision_attention = match &vision_config {
+            Some(config) => Some(AttentionImpl::resolve(
+                options.attention,
+                &device,
+                config.head_dim,
+            )?),
+            None => None,
+        };
 
         let tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
             .map_err(|e| InlError::Inference(format!("tokenizer parse failed: {e}")))?;
         let tokens = SpecialTokens::load(&config_bytes, &source, &tokenizer)?;
 
         let mut modalities = vec![Modality::Text];
-        if vision.is_some() {
+        if vision_config.is_some() {
             modalities.extend(
                 [Modality::Image, Modality::Video]
                     .into_iter()
                     .filter(|&m| wants(m)),
             );
         }
-        if audio.is_some() {
+        if audio_config.is_some() {
             modalities.push(Modality::Audio);
         }
         let info = EngineInfo {
@@ -334,7 +332,7 @@ impl Loaded {
             dimension: options.output_dim.unwrap_or(FULL_DIM),
             dtype: dtype_name(dtype).to_string(),
             device: device_label(&device),
-            attention: match vision.as_ref().map(VisionTower::attention_impl) {
+            attention: match vision_attention {
                 Some(AttentionImpl::MetalSdpa) => "fused",
                 Some(AttentionImpl::Tiled) => "tiled",
                 None => "eager",
@@ -345,8 +343,11 @@ impl Loaded {
         };
         Ok(Self {
             text,
-            vision,
-            audio,
+            source,
+            vision_config,
+            audio_config,
+            vision: Mutex::new(None),
+            audio: Mutex::new(None),
             tokenizer,
             tokens,
             device,
@@ -355,6 +356,64 @@ impl Loaded {
             info,
             text_hidden,
         })
+    }
+
+    fn is_vision_loaded(&self) -> bool {
+        self.vision.lock().is_some()
+    }
+
+    fn is_audio_loaded(&self) -> bool {
+        self.audio.lock().is_some()
+    }
+
+    fn loaded_modalities(&self) -> Vec<Modality> {
+        let mut loaded = vec![Modality::Text];
+        if self.is_vision_loaded() {
+            for modality in [Modality::Image, Modality::Video] {
+                if self.info.modalities.contains(&modality) {
+                    loaded.push(modality);
+                }
+            }
+        }
+        if self.is_audio_loaded() && self.info.modalities.contains(&Modality::Audio) {
+            loaded.push(Modality::Audio);
+        }
+        loaded
+    }
+
+    fn unload_media(&self) -> bool {
+        let had_vision = self.vision.lock().take().is_some();
+        let had_audio = self.audio.lock().take().is_some();
+        had_vision || had_audio
+    }
+
+    fn build_vision_tower(&self) -> Result<VisionTower> {
+        let config = self.vision_config.clone().ok_or_else(|| {
+            InlError::InvalidInput("this engine was loaded without image/video support".to_string())
+        })?;
+        let weights = self.source.weight_files()?;
+        // SAFETY: the safetensors files are not modified while the model is loaded.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&weights, self.dtype, &self.device) }
+            .map_err(|e| InlError::Inference(format!("vision weight load failed: {e}")))?;
+        let mut tower = VisionTower::new(config, self.text_hidden, vb)
+            .map_err(|e| InlError::Inference(format!("vision build failed: {e}")))?
+            .with_attention(self.options.attention)?;
+        if let Some(tile) = self.options.vision_attention_tile {
+            tower = tower.with_attention_tile(tile)?;
+        }
+        Ok(tower)
+    }
+
+    fn build_audio_tower(&self) -> Result<AudioTower> {
+        let config = self.audio_config.clone().ok_or_else(|| {
+            InlError::InvalidInput("this engine was loaded without audio support".to_string())
+        })?;
+        let weights = self.source.weight_files()?;
+        // SAFETY: the safetensors files are not modified while the model is loaded.
+        let vb = unsafe { VarBuilder::from_mmaped_safetensors(&weights, self.dtype, &self.device) }
+            .map_err(|e| InlError::Inference(format!("audio weight load failed: {e}")))?;
+        AudioTower::new(config, self.text_hidden, vb)
+            .map_err(|e| InlError::Inference(format!("audio build failed: {e}")))
     }
 
     fn decode_media(&self, inputs: &[MultimodalInput]) -> Result<DecodedMedia> {
@@ -425,10 +484,11 @@ impl Loaded {
         frames: &[&PreprocessedImage],
         output_length: usize,
     ) -> Result<Vec<SoftTokens>> {
-        let vision = self
-            .vision
-            .as_ref()
-            .expect("images and video decode only when the vision tower is loaded");
+        let mut slot = self.vision.lock();
+        if slot.is_none() {
+            *slot = Some(self.build_vision_tower()?);
+        }
+        let vision = slot.as_ref().expect("vision tower initialized on demand");
         let batch = frames.len();
         let patches = frames
             .iter()
@@ -483,10 +543,11 @@ impl Loaded {
     }
 
     fn run_audio(&self, clips: &[&AudioFeatures]) -> Result<Vec<SoftTokens>> {
-        let tower = self
-            .audio
-            .as_ref()
-            .expect("audio decodes only when the audio tower is loaded");
+        let mut slot = self.audio.lock();
+        if slot.is_none() {
+            *slot = Some(self.build_audio_tower()?);
+        }
+        let tower = slot.as_ref().expect("audio tower initialized on demand");
         let output = infer(tower.forward(clips))?;
         let soft = infer(
             tower
@@ -906,6 +967,34 @@ impl MultimodalEmbedder {
         Ok(out)
     }
 
+    pub fn is_vision_loaded(&self) -> bool {
+        self.slot
+            .try_get()
+            .is_some_and(|loaded| loaded.is_vision_loaded())
+    }
+
+    pub fn is_audio_loaded(&self) -> bool {
+        self.slot
+            .try_get()
+            .is_some_and(|loaded| loaded.is_audio_loaded())
+    }
+
+    pub fn loaded_modalities(&self) -> Vec<Modality> {
+        self.slot
+            .try_get()
+            .map(|loaded| loaded.loaded_modalities())
+            .unwrap_or_default()
+    }
+
+    pub async fn unload_media(&self) -> bool {
+        let Some(loaded) = self.slot.try_get() else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || loaded.unload_media())
+            .await
+            .unwrap_or(false)
+    }
+
     async fn ensure_loaded(&self) -> Result<Arc<Loaded>> {
         self.slot
             .get_or_load(|| {
@@ -939,6 +1028,14 @@ impl MultimodalEngine for MultimodalEmbedder {
 
     fn is_loaded(&self) -> bool {
         self.slot.is_loaded()
+    }
+
+    fn loaded_modalities(&self) -> Vec<Modality> {
+        MultimodalEmbedder::loaded_modalities(self)
+    }
+
+    async fn unload_media(&self) -> bool {
+        MultimodalEmbedder::unload_media(self).await
     }
 }
 
@@ -1012,5 +1109,110 @@ mod tests {
         let batches = plan_batches(&[5000, 10, 10], 8, 100);
         assert_eq!(batches, vec![vec![0], vec![1, 2]]);
         assert!(plan_batches(&[], 8, 100).is_empty());
+    }
+
+    fn tiny_multimodal_dir() -> tempfile::TempDir {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../inl-text/tests/fixtures/tiny_embeddinggemma2");
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["model.safetensors", "tokenizer.json"] {
+            std::fs::copy(src.join(name), dir.path().join(name)).unwrap();
+        }
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(src.join("config.json")).unwrap()).unwrap();
+        config["image_token_id"] = serde_json::json!(61);
+        config["video_token_id"] = serde_json::json!(62);
+        config["audio_token_id"] = serde_json::json!(63);
+        config["vision_config"] = serde_json::json!({
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "hidden_activation": "gelu_pytorch_tanh",
+            "rms_norm_eps": 1e-6,
+            "attention_bias": false,
+            "patch_size": 16,
+            "pooling_kernel_size": 3,
+            "position_embedding_size": 32,
+            "rope_parameters": { "rope_theta": 100.0, "rope_type": "axial" },
+            "standardize": false,
+            "use_clipped_linears": false
+        });
+        config["audio_config"] = serde_json::json!({
+            "hidden_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "attention_chunk_size": 12,
+            "attention_context_left": 13,
+            "attention_context_right": 0,
+            "attention_logit_cap": 50.0,
+            "conv_kernel_size": 5,
+            "hidden_act": "silu",
+            "residual_weight": 0.5,
+            "rms_norm_eps": 1e-6,
+            "subsampling_conv_channels": [128, 32],
+            "output_proj_dims": 32,
+            "use_clipped_linears": true
+        });
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        let tokenizer_config = serde_json::json!({
+            "image_token": "w57",
+            "video_token": "w58",
+            "audio_token": "w59",
+            "boi_token": "w55",
+            "eoi_token": "w56",
+            "boa_token": "w53",
+            "eoa_token": "w54"
+        });
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::to_vec(&tokenizer_config).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn text_only_requests_in_multimodal_mode_never_load_vision_or_audio_towers() {
+        let dir = tiny_multimodal_dir();
+        let embedder = MultimodalEmbedder::new(
+            MultimodalOptions::default()
+                .with_id(dir.path().display().to_string())
+                .with_device(DeviceSpec::Cpu),
+        );
+        assert!(embedder.loaded_modalities().is_empty());
+        let info = embedder.load().await.unwrap();
+        assert_eq!(
+            info.modalities,
+            vec![
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio
+            ]
+        );
+        assert_eq!(embedder.loaded_modalities(), vec![Modality::Text]);
+        assert!(!embedder.is_vision_loaded());
+        assert!(!embedder.is_audio_loaded());
+
+        let vectors = embedder
+            .embed(vec![MultimodalInput {
+                text: Some("w0 w1 w2".to_string()),
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        assert_eq!(vectors.len(), 1);
+        assert_eq!(vectors[0].len(), 24);
+        assert_eq!(embedder.loaded_modalities(), vec![Modality::Text]);
+        assert!(!embedder.is_vision_loaded());
+        assert!(!embedder.is_audio_loaded());
+        assert!(!embedder.unload_media().await);
     }
 }

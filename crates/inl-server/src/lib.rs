@@ -43,6 +43,8 @@ const BODY_BUDGET_EXEMPT_DIVISOR: usize = 128;
 
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 0;
 
+pub const DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS: u64 = 300;
+
 pub fn idle_timeout_from_seconds(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
@@ -197,6 +199,13 @@ impl Engine {
         }
     }
 
+    pub async fn unload_media(&self) -> bool {
+        match self {
+            Self::Multimodal(engine) => engine.unload_media().await,
+            Self::Dense(_) | Self::Sparse(_) | Self::Late(_) | Self::Transcribe(_) => false,
+        }
+    }
+
     pub fn is_loaded(&self) -> bool {
         match self {
             Self::Dense(engine) => engine.is_loaded(),
@@ -204,6 +213,26 @@ impl Engine {
             Self::Multimodal(engine) => engine.is_loaded(),
             Self::Late(engine) => engine.is_loaded(),
             Self::Transcribe(engine) => engine.is_loaded(),
+        }
+    }
+
+    pub fn loaded_modalities(&self) -> Vec<Modality> {
+        match self {
+            Self::Multimodal(engine) => engine.loaded_modalities(),
+            Self::Transcribe(engine) => {
+                if engine.is_loaded() {
+                    vec![Modality::Audio]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Dense(_) | Self::Sparse(_) | Self::Late(_) => {
+                if self.is_loaded() {
+                    vec![Modality::Text]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 }
@@ -236,6 +265,7 @@ pub struct ServeOptions {
     pub host: IpAddr,
     pub port: u16,
     pub idle_timeout: Option<Duration>,
+    pub media_idle_timeout: Option<Duration>,
     pub max_inputs: usize,
     pub max_request_bytes: usize,
     pub state_dir: PathBuf,
@@ -287,6 +317,8 @@ pub struct Health {
     pub max_length: usize,
     #[serde(default)]
     pub modalities: Vec<String>,
+    #[serde(default)]
+    pub loaded_modalities: Vec<String>,
     pub max_inputs: usize,
     pub instance: String,
     pub pid: u32,
@@ -341,6 +373,7 @@ pub struct Server {
     state: Arc<AppState>,
     files: StateFiles,
     idle_timeout: Option<Duration>,
+    media_idle_timeout: Option<Duration>,
     max_request_bytes: usize,
 }
 
@@ -361,6 +394,8 @@ struct AppState {
     requests_total: AtomicU64,
     in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
+    last_media_activity: Mutex<Option<Instant>>,
+    media_activity: tokio::sync::Notify,
     count_lane: tokio::sync::Mutex<()>,
     wedged: tokio::sync::Notify,
     shutdown: tokio::sync::Notify,
@@ -589,6 +624,8 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         requests_total: AtomicU64::new(0),
         in_flight: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
+        last_media_activity: Mutex::new(None),
+        media_activity: tokio::sync::Notify::new(),
         count_lane: tokio::sync::Mutex::new(()),
         wedged: tokio::sync::Notify::new(),
         shutdown: tokio::sync::Notify::new(),
@@ -604,6 +641,7 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         state,
         files,
         idle_timeout: options.idle_timeout,
+        media_idle_timeout: options.media_idle_timeout,
         max_request_bytes: options.max_request_bytes.max(1),
     }))
 }
@@ -675,6 +713,12 @@ impl AppState {
                 .iter()
                 .map(|m| m.as_str().to_string())
                 .collect(),
+            loaded_modalities: self
+                .engine
+                .loaded_modalities()
+                .iter()
+                .map(|m| m.as_str().to_string())
+                .collect(),
             max_inputs: self.max_inputs,
             instance: self.instance.clone(),
             pid: std::process::id(),
@@ -702,6 +746,21 @@ impl AppState {
 
     fn touch(&self) {
         *self.last_activity.lock().expect("activity lock") = Instant::now();
+    }
+
+    fn touch_media(&self) {
+        *self
+            .last_media_activity
+            .lock()
+            .expect("media activity lock") = Some(Instant::now());
+        self.media_activity.notify_one();
+    }
+
+    fn clear_media_activity(&self) {
+        *self
+            .last_media_activity
+            .lock()
+            .expect("media activity lock") = None;
     }
 
     fn prefix(&self, input_type: Option<InputType>) -> Option<&str> {
@@ -742,9 +801,18 @@ impl Server {
             state,
             files,
             idle_timeout,
+            media_idle_timeout,
             max_request_bytes,
         } = self;
         let router = router(Arc::clone(&state), max_request_bytes);
+        let media_reaper = media_idle_timeout
+            .filter(|_| state.kind == EngineKind::Multimodal)
+            .map(|timeout| {
+                let watched = Arc::clone(&state);
+                tokio::spawn(async move {
+                    reap_idle_media(&watched, timeout).await;
+                })
+            });
         let (reason_tx, reason_rx) = tokio::sync::oneshot::channel();
         let watched = Arc::clone(&state);
         let signal = async move {
@@ -780,8 +848,41 @@ impl Server {
                 StopReason::Signal
             }
         };
+        if let Some(reaper) = media_reaper {
+            reaper.abort();
+        }
         drop(files);
         Ok(reason)
+    }
+}
+
+async fn reap_idle_media(state: &AppState, timeout: Duration) {
+    loop {
+        let last = *state
+            .last_media_activity
+            .lock()
+            .expect("media activity lock");
+        let Some(last) = last else {
+            state.media_activity.notified().await;
+            continue;
+        };
+        let deadline = last + timeout;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {}
+            () = state.media_activity.notified() => continue,
+        }
+        if state.in_flight.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+            continue;
+        }
+        let current = *state
+            .last_media_activity
+            .lock()
+            .expect("media activity lock");
+        if current.is_some_and(|ts| ts.elapsed() >= timeout) {
+            state.engine.unload_media().await;
+            state.clear_media_activity();
+        }
     }
 }
 
@@ -813,6 +914,7 @@ fn router(state: Arc<AppState>, max_request_bytes: usize) -> Router {
     let admin = Router::new()
         .route("/health", get(health))
         .route("/admin/unload", post(admin_unload))
+        .route("/admin/unload-media", post(admin_unload_media))
         .route("/admin/shutdown", post(admin_shutdown));
     let embeddings = match state.engine.kind() {
         EngineKind::Dense => Router::new()
@@ -939,7 +1041,25 @@ async fn health(State(app): State<BodyLimited>) -> Json<Health> {
 
 async fn admin_unload(State(app): State<BodyLimited>) -> Json<serde_json::Value> {
     let unloaded = app.state.engine.unload().await;
+    app.state.clear_media_activity();
     Json(json!({ "unloaded": unloaded, "loaded": app.state.engine.is_loaded() }))
+}
+
+async fn admin_unload_media(State(app): State<BodyLimited>) -> Json<serde_json::Value> {
+    let unloaded = app.state.engine.unload_media().await;
+    app.state.clear_media_activity();
+    let loaded_modalities: Vec<&'static str> = app
+        .state
+        .engine
+        .loaded_modalities()
+        .into_iter()
+        .map(Modality::as_str)
+        .collect();
+    Json(json!({
+        "unloaded": unloaded,
+        "loaded": app.state.engine.is_loaded(),
+        "loaded_modalities": loaded_modalities,
+    }))
 }
 
 async fn admin_shutdown(State(app): State<BodyLimited>) -> Json<serde_json::Value> {
@@ -1424,11 +1544,15 @@ async fn openai_embeddings(
             }
             Engine::Multimodal(_) => {
                 let inputs = openai_multimodal_inputs(state, request.input, request.input_type)?;
+                let has_media = inputs_have_media(&inputs);
                 let vectors = state
                     .engine
                     .embed_multimodal(inputs)
                     .await
                     .map_err(|error| engine_error(state, error))?;
+                if has_media {
+                    state.touch_media();
+                }
                 OpenAiEmbedded::Dense {
                     vectors,
                     tokens: 0,
@@ -1784,11 +1908,15 @@ async fn embed_multimodal(
                 ),
             ));
         }
+        let has_media = inputs_have_media(&inputs);
         let vectors = state
             .engine
             .embed_multimodal(inputs)
             .await
             .map_err(|error| engine_error(state, error))?;
+        if has_media {
+            state.touch_media();
+        }
         Ok(json!({
             "embeddings": vectors,
             "model": state.info.model_id,
@@ -2159,6 +2287,12 @@ async fn openai_audio_transcriptions(
     }
 }
 
+fn inputs_have_media(inputs: &[MultimodalInput]) -> bool {
+    inputs
+        .iter()
+        .any(|i| !i.images.is_empty() || !i.videos.is_empty() || !i.audios.is_empty())
+}
+
 fn engine_error(state: &AppState, error: InlError) -> ApiError {
     match error {
         InlError::InvalidInput(_) => {
@@ -2415,6 +2549,25 @@ impl DaemonClient {
         if !response.status().is_success() {
             return Err(InlError::Other(format!(
                 "{} refused unload: {}",
+                self.url,
+                response.status()
+            )));
+        }
+        let body: serde_json::Value = response.json().await.map_err(http_error)?;
+        Ok(body["unloaded"].as_bool().unwrap_or(false))
+    }
+
+    pub async fn unload_media(&self) -> Result<bool> {
+        let response = self
+            .client
+            .post(format!("{}/admin/unload-media", self.url))
+            .json(&json!({}))
+            .send()
+            .await
+            .map_err(http_error)?;
+        if !response.status().is_success() {
+            return Err(InlError::Other(format!(
+                "{} refused unload-media: {}",
                 self.url,
                 response.status()
             )));

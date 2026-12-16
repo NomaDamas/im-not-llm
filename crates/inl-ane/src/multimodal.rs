@@ -426,6 +426,34 @@ impl MultimodalEngine for AneMultimodalEmbedder {
     fn is_loaded(&self) -> bool {
         self.ane.slot.is_loaded()
     }
+
+    fn loaded_modalities(&self) -> Vec<Modality> {
+        let Some(loaded) = self.ane.slot.try_get() else {
+            return Vec::new();
+        };
+        let mut active = vec![Modality::Text];
+        if loaded.vision.is_loaded() {
+            for modality in [Modality::Image, Modality::Video] {
+                if self.modalities.contains(&modality) {
+                    active.push(modality);
+                }
+            }
+        }
+        if loaded.audio.is_loaded() && self.modalities.contains(&Modality::Audio) {
+            active.push(Modality::Audio);
+        }
+        active
+    }
+
+    async fn unload_media(&self) -> bool {
+        let Some(loaded) = self.ane.slot.try_get() else {
+            return false;
+        };
+        let _gate = self.ane.gate.lock().await;
+        let had_vision = loaded.vision.unload();
+        let had_audio = loaded.audio.unload();
+        had_vision || had_audio
+    }
 }
 
 pub(crate) struct VisionRuntime {
@@ -485,10 +513,80 @@ pub(crate) fn check_audio_tokens(tokenizer: &Tokenizer) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_vision_tokens(tokenizer: &Tokenizer) -> Result<()> {
+    for (token, id) in [
+        (IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER_ID),
+        (IMAGE_OPEN, IMAGE_OPEN_ID),
+        (IMAGE_CLOSE, IMAGE_CLOSE_ID),
+    ] {
+        match tokenizer.token_to_id(token) {
+            Some(found) if found == id => {}
+            other => {
+                return Err(InlError::Inference(format!(
+                    "the package tokenizer maps {token} to {other:?}, expected id {id}"
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) struct VisionSlot {
+    source: Option<String>,
+    cache: PathBuf,
+    runtime: Mutex<Option<Arc<VisionRuntime>>>,
+    opening: std::sync::Mutex<()>,
+}
+
+impl VisionSlot {
+    pub(crate) fn new(source: Option<String>, cache: PathBuf) -> Self {
+        Self {
+            source,
+            cache,
+            runtime: Mutex::new(None),
+            opening: std::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn opened(&self) -> Option<Arc<VisionRuntime>> {
+        self.runtime.lock().clone()
+    }
+
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.runtime.lock().is_some()
+    }
+
+    pub(crate) fn unload(&self) -> bool {
+        self.runtime.lock().take().is_some()
+    }
+
+    pub(crate) fn get(&self, tokenizer: &Tokenizer) -> Result<Arc<VisionRuntime>> {
+        if let Some(runtime) = self.runtime.lock().clone() {
+            return Ok(runtime);
+        }
+        let Some(source) = &self.source else {
+            return Err(InlError::InvalidInput(
+                "image input is not enabled: serve with the image modality".into(),
+            ));
+        };
+        let _opening = self
+            .opening
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(runtime) = self.runtime.lock().clone() {
+            return Ok(runtime);
+        }
+        let package = crate::package::resolve(source, self.cache.clone(), true)?;
+        let runtime = Arc::new(VisionRuntime::load(&package, &self.cache, tokenizer)?);
+        *self.runtime.lock() = Some(Arc::clone(&runtime));
+        Ok(runtime)
+    }
+}
+
 pub(crate) struct AudioSlot {
     source: Option<String>,
     cache: PathBuf,
-    runtime: std::sync::OnceLock<AudioRuntime>,
+    runtime: Mutex<Option<Arc<AudioRuntime>>>,
     opening: std::sync::Mutex<()>,
 }
 
@@ -497,17 +595,25 @@ impl AudioSlot {
         Self {
             source,
             cache,
-            runtime: std::sync::OnceLock::new(),
+            runtime: Mutex::new(None),
             opening: std::sync::Mutex::new(()),
         }
     }
 
-    pub(crate) fn opened(&self) -> Option<&AudioRuntime> {
-        self.runtime.get()
+    pub(crate) fn opened(&self) -> Option<Arc<AudioRuntime>> {
+        self.runtime.lock().clone()
     }
 
-    pub(crate) fn get(&self) -> Result<&AudioRuntime> {
-        if let Some(runtime) = self.runtime.get() {
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.runtime.lock().is_some()
+    }
+
+    pub(crate) fn unload(&self) -> bool {
+        self.runtime.lock().take().is_some()
+    }
+
+    pub(crate) fn get(&self) -> Result<Arc<AudioRuntime>> {
+        if let Some(runtime) = self.runtime.lock().clone() {
             return Ok(runtime);
         }
         let Some(source) = &self.source else {
@@ -520,11 +626,12 @@ impl AudioSlot {
             .opening
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(runtime) = self.runtime.get() {
+        if let Some(runtime) = self.runtime.lock().clone() {
             return Ok(runtime);
         }
-        let runtime = AudioRuntime::open(source, &self.cache)?;
-        Ok(self.runtime.get_or_init(|| runtime))
+        let runtime = Arc::new(AudioRuntime::open(source, &self.cache)?);
+        *self.runtime.lock() = Some(Arc::clone(&runtime));
+        Ok(runtime)
     }
 }
 
@@ -619,20 +726,7 @@ const VISION_INPUTS: [&str; 5] = [
 
 impl VisionRuntime {
     pub(crate) fn load(package: &Package, cache: &Path, tokenizer: &Tokenizer) -> Result<Self> {
-        for (token, id) in [
-            (IMAGE_PLACEHOLDER, IMAGE_PLACEHOLDER_ID),
-            (IMAGE_OPEN, IMAGE_OPEN_ID),
-            (IMAGE_CLOSE, IMAGE_CLOSE_ID),
-        ] {
-            match tokenizer.token_to_id(token) {
-                Some(found) if found == id => {}
-                other => {
-                    return Err(InlError::Inference(format!(
-                        "the package tokenizer maps {token} to {other:?}, expected id {id}"
-                    )))
-                }
-            }
-        }
+        check_vision_tokens(tokenizer)?;
         let manifest = package.vision()?.clone();
         let spec = package.vision_package()?;
         let mut specs = BTreeMap::new();
@@ -671,16 +765,12 @@ impl VisionRuntime {
 impl Loaded {
     pub(crate) fn vision_function_loaded(&self, budget: usize) -> bool {
         self.vision
-            .as_ref()
+            .opened()
             .is_some_and(|vision| vision.functions.lock().contains_key(&budget))
     }
 
-    fn vision(&self) -> Result<&VisionRuntime> {
-        self.vision.as_ref().ok_or_else(|| {
-            InlError::InvalidInput(
-                "image input is not enabled: serve with the image modality".into(),
-            )
-        })
+    fn vision(&self) -> Result<Arc<VisionRuntime>> {
+        self.vision.get(&self.tokenizer)
     }
 
     pub(crate) fn prepare_media(
@@ -920,7 +1010,7 @@ impl Loaded {
 }
 
 impl Loaded {
-    fn audio(&self) -> Result<&AudioRuntime> {
+    fn audio(&self) -> Result<Arc<AudioRuntime>> {
         self.audio.get()
     }
 
@@ -1163,6 +1253,24 @@ mod tests {
         assert!(missing.get().is_err());
         assert!(missing.get().is_err());
         assert!(missing.opened().is_none());
+        assert!(!missing.unload());
+    }
+
+    #[test]
+    fn the_vision_package_opens_on_the_first_image_not_at_load() {
+        let tokenizer = Tokenizer::new(tokenizers::models::wordlevel::WordLevel::default());
+        let none = VisionSlot::new(None, PathBuf::from("/unused"));
+        let error = none.get(&tokenizer).err().unwrap();
+        assert!(matches!(error, InlError::InvalidInput(_)), "{error}");
+        assert!(error.to_string().contains("image"), "{error}");
+        let missing = VisionSlot::new(
+            Some("/no/such/vision/package".into()),
+            PathBuf::from("/unused"),
+        );
+        assert!(!missing.is_loaded());
+        assert!(missing.get(&tokenizer).is_err());
+        assert!(!missing.is_loaded());
+        assert!(!missing.unload());
     }
 
     #[test]

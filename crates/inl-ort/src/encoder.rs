@@ -1,6 +1,6 @@
 use crate::options::{
-    plan_with_availability, ExecutionPlan, OrtPrecision, OrtSparseOptions, Provider,
-    ProviderAvailability,
+    effective_max_batch_tokens, plan_with_availability, ExecutionPlan, OrtPrecision,
+    OrtSparseOptions, Provider, ProviderAvailability,
 };
 use crate::pooling::{build_inputs, pool_max_logits, restore_order};
 use async_trait::async_trait;
@@ -36,28 +36,28 @@ fn ort_error(what: &str, error: impl std::fmt::Display) -> InlError {
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_available() -> bool {
+pub(crate) fn cuda_available() -> bool {
     use ort::ep::ExecutionProvider;
     ort::ep::CUDA::default().is_available().unwrap_or(false)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn cuda_available() -> bool {
+pub(crate) fn cuda_available() -> bool {
     false
 }
 
 #[cfg(feature = "directml")]
-fn directml_available() -> bool {
+pub(crate) fn directml_available() -> bool {
     use ort::ep::ExecutionProvider;
     ort::ep::DirectML::default().is_available().unwrap_or(false)
 }
 
 #[cfg(not(feature = "directml"))]
-fn directml_available() -> bool {
+pub(crate) fn directml_available() -> bool {
     false
 }
 
-fn build_session(
+pub(crate) fn build_session(
     path: &std::path::Path,
     provider: Provider,
     intra_threads: Option<usize>,
@@ -174,8 +174,9 @@ impl OrtSparseEncoder {
             return Ok(Vec::new());
         }
         let loaded = self.loaded().await?;
-        let (batch_size, max_batch_tokens) =
-            (self.options.batch_size, self.options.max_batch_tokens);
+        let batch_size = self.options.batch_size;
+        let max_batch_tokens =
+            effective_max_batch_tokens(self.options.max_batch_tokens, loaded.provider);
         tokio::task::spawn_blocking(move || {
             let tokenized = tokenize_all(&loaded.tokenizer, &inputs)?;
             let lengths: Vec<usize> = tokenized.iter().map(Vec::len).collect();

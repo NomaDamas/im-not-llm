@@ -34,6 +34,9 @@ pub enum OrtPrecision {
     Fp16,
     Bf16,
     Int8,
+    W8,
+    Q4,
+    Q4F16,
     Fp32,
 }
 
@@ -43,10 +46,13 @@ impl OrtPrecision {
             None | Some("") | Some("auto") => Ok(Self::Auto),
             Some("fp16") | Some("f16") => Ok(Self::Fp16),
             Some("bf16") => Ok(Self::Bf16),
-            Some("int8") | Some("i8") => Ok(Self::Int8),
+            Some("int8") | Some("i8") | Some("q8") => Ok(Self::Int8),
+            Some("w8") | Some("weight8") => Ok(Self::W8),
+            Some("q4") | Some("int4") | Some("i4") => Ok(Self::Q4),
+            Some("q4f16") | Some("int4f16") => Ok(Self::Q4F16),
             Some("fp32") | Some("f32") => Ok(Self::Fp32),
             Some(other) => Err(InlError::Config(format!(
-                "unknown ort precision {other:?} (expected auto, fp16, bf16, fp32 or int8)"
+                "unknown ort precision {other:?} (expected auto, fp16, bf16, fp32, int8, q8, w8, q4, int4 or q4f16)"
             ))),
         }
     }
@@ -57,6 +63,9 @@ impl OrtPrecision {
             Self::Fp16 => Some("model.fp16.onnx"),
             Self::Bf16 => Some("model.bf16.onnx"),
             Self::Int8 => Some("model.int8.onnx"),
+            Self::W8 => Some("model.w8.onnx"),
+            Self::Q4 => Some("model.q4.onnx"),
+            Self::Q4F16 => Some("model.q4f16.onnx"),
             Self::Fp32 => Some("model.fp32.onnx"),
         }
     }
@@ -67,8 +76,15 @@ impl OrtPrecision {
             Self::Fp16 => "f16",
             Self::Bf16 => "bf16",
             Self::Int8 => "int8",
+            Self::W8 => "w8",
+            Self::Q4 => "q4",
+            Self::Q4F16 => "q4f16",
             Self::Fp32 => "f32",
         }
+    }
+
+    pub fn is_quantized(self) -> bool {
+        matches!(self, Self::Int8 | Self::W8 | Self::Q4 | Self::Q4F16)
     }
 }
 
@@ -87,6 +103,17 @@ pub struct OrtSparseOptions {
 }
 
 pub const DEFAULT_ORT_MAX_BATCH_TOKENS: usize = 1024;
+pub const DEFAULT_ORT_CPU_MAX_BATCH_TOKENS: usize = 256;
+
+pub(crate) fn effective_max_batch_tokens(configured: usize, provider: Provider) -> usize {
+    if configured != DEFAULT_ORT_MAX_BATCH_TOKENS {
+        return configured;
+    }
+    match provider {
+        Provider::Cpu => DEFAULT_ORT_CPU_MAX_BATCH_TOKENS,
+        Provider::Cuda | Provider::DirectMl => DEFAULT_ORT_MAX_BATCH_TOKENS,
+    }
+}
 
 impl Default for OrtSparseOptions {
     fn default() -> Self {
@@ -226,17 +253,24 @@ pub fn plan_with_availability(
     precision: OrtPrecision,
     avail: ProviderAvailability,
 ) -> Result<ExecutionPlan> {
-    if matches!(device, OrtDevice::Cuda | OrtDevice::DirectMl) && precision == OrtPrecision::Int8 {
+    if matches!(device, OrtDevice::Cuda | OrtDevice::DirectMl)
+        && matches!(precision, OrtPrecision::Int8 | OrtPrecision::W8)
+    {
         return Err(InlError::Config(
-            "int8 graphs run on the CPU only; use precision fp16 or fp32 with GPU providers"
+            "int8/w8 graphs run on the CPU only; use precision fp16 or fp32 with GPU providers"
                 .to_string(),
+        ));
+    }
+    if device == OrtDevice::DirectMl && precision == OrtPrecision::Bf16 {
+        return Err(InlError::Config(
+            "bf16 graphs are not supported on DirectML; use precision fp16 or fp32".to_string(),
         ));
     }
 
     let (provider, providers, fallback) = match device {
         OrtDevice::Cpu => (Provider::Cpu, vec![Provider::Cpu], None),
         OrtDevice::Auto => {
-            if precision == OrtPrecision::Int8 {
+            if matches!(precision, OrtPrecision::Int8 | OrtPrecision::W8) {
                 (Provider::Cpu, vec![Provider::Cpu], None)
             } else {
                 let mut chain = Vec::with_capacity(3);
@@ -322,6 +356,14 @@ mod tests {
         assert_eq!(
             OrtPrecision::parse(Some("INT8")).unwrap(),
             OrtPrecision::Int8
+        );
+        assert_eq!(OrtPrecision::parse(Some("q8")).unwrap(), OrtPrecision::Int8);
+        assert_eq!(OrtPrecision::parse(Some("w8")).unwrap(), OrtPrecision::W8);
+        assert_eq!(OrtPrecision::parse(Some("q4")).unwrap(), OrtPrecision::Q4);
+        assert_eq!(OrtPrecision::parse(Some("int4")).unwrap(), OrtPrecision::Q4);
+        assert_eq!(
+            OrtPrecision::parse(Some("q4f16")).unwrap(),
+            OrtPrecision::Q4F16
         );
         assert_eq!(
             OrtPrecision::parse(Some("f16")).unwrap(),
@@ -478,7 +520,29 @@ mod tests {
         assert_eq!(OrtPrecision::Fp16.file_name(), Some("model.fp16.onnx"));
         assert_eq!(OrtPrecision::Bf16.file_name(), Some("model.bf16.onnx"));
         assert_eq!(OrtPrecision::Int8.file_name(), Some("model.int8.onnx"));
+        assert_eq!(OrtPrecision::W8.file_name(), Some("model.w8.onnx"));
+        assert_eq!(OrtPrecision::Q4.file_name(), Some("model.q4.onnx"));
+        assert_eq!(OrtPrecision::Q4F16.file_name(), Some("model.q4f16.onnx"));
         assert_eq!(OrtPrecision::Fp32.file_name(), Some("model.fp32.onnx"));
         assert_eq!(OrtPrecision::Auto.file_name(), None);
+    }
+
+    #[test]
+    fn cpu_default_max_batch_tokens_is_capped_while_gpu_and_explicit_overrides_stay_intact() {
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::Cpu),
+            DEFAULT_ORT_CPU_MAX_BATCH_TOKENS
+        );
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::Cuda),
+            DEFAULT_ORT_MAX_BATCH_TOKENS
+        );
+        assert_eq!(
+            effective_max_batch_tokens(DEFAULT_ORT_MAX_BATCH_TOKENS, Provider::DirectMl),
+            DEFAULT_ORT_MAX_BATCH_TOKENS
+        );
+        assert_eq!(effective_max_batch_tokens(512, Provider::Cpu), 512);
+        assert_eq!(effective_max_batch_tokens(2048, Provider::Cpu), 2048);
+        assert_eq!(effective_max_batch_tokens(128, Provider::Cuda), 128);
     }
 }

@@ -84,6 +84,12 @@ async fn int8_stays_close_to_candle() {
 
 #[tokio::test]
 #[ignore = "needs exported ONNX graphs and the KURE-Sparse-nano checkpoint"]
+async fn w8_stays_near_lossless_vs_candle() {
+    parity(OrtPrecision::W8, 0.999, 0.96).await;
+}
+
+#[tokio::test]
+#[ignore = "needs exported ONNX graphs and the KURE-Sparse-nano checkpoint"]
 async fn directml_request_without_directml_runs_on_the_cpu() {
     let dir = std::env::var("INL_ORT_MODEL_DIR").expect("INL_ORT_MODEL_DIR");
     let ort = OrtSparseEncoder::new(
