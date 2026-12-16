@@ -84,6 +84,18 @@ pub trait MultimodalEngine: Send + Sync {
     async fn unload(&self) -> bool;
 
     fn is_loaded(&self) -> bool;
+
+    fn loaded_modalities(&self) -> Vec<Modality> {
+        if self.is_loaded() {
+            vec![Modality::Text]
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn unload_media(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

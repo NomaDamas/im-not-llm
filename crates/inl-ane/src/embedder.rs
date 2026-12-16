@@ -1,6 +1,6 @@
 use crate::coreml::{self, Function};
 use crate::layout::{self, Call, Family, Segment, SPLADE_BLOCK};
-use crate::multimodal::{check_audio_tokens, AudioSlot, VisionRuntime};
+use crate::multimodal::{check_audio_tokens, check_vision_tokens, AudioSlot, VisionSlot};
 use crate::package::{self, FunctionSpec, Package, Part};
 use crate::table::TokenTable;
 use async_trait::async_trait;
@@ -83,7 +83,7 @@ pub(crate) struct Loaded {
     pub(crate) dimension: usize,
     pub(crate) table: TokenTable,
     head: Head,
-    pub(crate) vision: Option<VisionRuntime>,
+    pub(crate) vision: VisionSlot,
     pub(crate) audio: AudioSlot,
     functions: Mutex<BTreeMap<usize, Function>>,
     pub(crate) source: FunctionSource,
@@ -287,7 +287,7 @@ impl Loaded {
             ));
         }
         let cache = model_cache_dir(options.cache_dir.as_deref());
-        let package = package::resolve(&options.id, cache.clone(), with_vision)?;
+        let package = package::resolve(&options.id, cache.clone(), false)?;
         let family = package.family;
         if family.is_sparse() != sparse {
             let (is, wanted) = if sparse {
@@ -350,9 +350,11 @@ impl Loaded {
             Head::Dense
         };
         let vision = if with_vision {
-            Some(VisionRuntime::load(&package, &cache, &tokenizer)?)
+            package.vision_package()?;
+            check_vision_tokens(&tokenizer)?;
+            VisionSlot::new(Some(options.id.clone()), cache.clone())
         } else {
-            None
+            VisionSlot::new(None, cache.clone())
         };
         if audio_package.is_some() {
             check_audio_tokens(&tokenizer)?;

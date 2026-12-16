@@ -1,35 +1,13 @@
 #!/usr/bin/env python3
 # /// script
 # requires-python = ">=3.10"
-# dependencies = ["torch", "transformers>=4.50", "onnx", "onnxruntime", "onnxscript", "numpy", "tokenizers"]
+# dependencies = ["torch", "transformers>=4.50", "onnx", "onnx-ir", "onnxruntime", "onnxscript", "numpy", "tokenizers<1"]
 # ///
-"""Export a ModernBERT SPLADE checkpoint (default: nlpai-lab/KURE-Sparse-nano)
-to ONNX for `inl-ort`: FP32, FP16 and INT8 (dynamic-quantized) graphs.
-
-The graph covers everything that is heavy: ModernBERT + the MLM head, the
-masked max over positions. Its output is `max_logits` `[batch, vocab]`
-(decoder bias included, f32). The monotone tail of ShiftedTopKSpladePooling
-(`ln(1 + relu(x - shift))`, vocabulary mask, canonical-term fold) runs in Rust,
-exactly as `inl-sparse` does it, so every precision shares one pooling.
-
-Inputs: `input_ids` i64 `[B,S]`, `attention_mask` i64 `[B,S]`,
-`pool_mask` i64 `[B,S]` (1 where a position may speak: real and not a prefix).
-
-Writes to --out:  model.fp32.onnx  model.fp16.onnx  model.int8.onnx
-                  tokenizer.json  pooling.json  config.json
-
-Then checks every graph against the PyTorch reference (full ShiftedTopK
-pooling) on Korean / English / 10-K style texts and prints cosine similarity
-and top-K overlap of the sparse vectors.
-
-    uv run scripts/ort/export_modernbert_splade_onnx.py --out /tmp/kure-ort
-"""
 
 from __future__ import annotations
 
 import argparse
 import json
-import math
 import shutil
 import sys
 from pathlib import Path
@@ -37,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 DEFAULT_MODEL = "nlpai-lab/KURE-Sparse-nano"
-NEG = -1.0e4  # "no speaking position": below any shift, representable in fp16
+NEG = -1.0e4
 
 CHECK_TEXTS = [
     "[D] 삼성전자는 2025년 반도체 부문에서 영업이익 개선을 발표했으며 HBM 수요 증가가 주요 요인이라고 밝혔다.",
@@ -83,7 +61,7 @@ def build_wrapper(snapshot: Path):
             logits = logits.masked_fill(pool_mask.unsqueeze(-1) == 0, NEG)
             return logits.max(dim=1).values.float()
 
-    mlm = AutoModelForMaskedLM.from_pretrained(snapshot, torch_dtype=torch.float32, attn_implementation="eager")
+    mlm = AutoModelForMaskedLM.from_pretrained(snapshot, dtype=torch.float32, attn_implementation="eager")
     mlm.eval()
     return SpladeMaxLogits(mlm)
 
@@ -127,29 +105,6 @@ def to_fp16(src: Path, dst: Path) -> None:
     onnx.save(converted, str(dst), save_as_external_data=False)
 
 
-def to_int8(src: Path, dst: Path, quantize_decoder: bool) -> None:
-    import onnx
-    from onnxruntime.quantization import QuantType, quantize_dynamic
-
-    exclude: list[str] = []
-    if not quantize_decoder:
-        # The tied 768 x vocab decoder decides which terms clear the SPLADE
-        # threshold; keep it in fp32 unless asked.
-        graph = onnx.load(str(src), load_external_data=False).graph
-        biggest = max(
-            (n for n in graph.node if n.op_type in ("MatMul", "Gemm")),
-            key=lambda n: _out_width(graph, n),
-        )
-        exclude = [biggest.name]
-    quantize_dynamic(
-        str(src),
-        str(dst),
-        weight_type=QuantType.QInt8,
-        op_types_to_quantize=["MatMul", "Gemm"],
-        nodes_to_exclude=exclude,
-    )
-
-
 def _out_width(graph, node) -> int:
     inits = {i.name: i for i in graph.initializer}
     width = 0
@@ -159,8 +114,134 @@ def _out_width(graph, node) -> int:
     return width
 
 
+def _find_decoder_node(graph):
+    return max(
+        (n for n in graph.node if n.op_type in ("MatMul", "Gemm")),
+        key=lambda n: _out_width(graph, n),
+    )
+
+
+def _quantize_embedding_gather_int8(model):
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = model.graph
+    inits = {i.name: i for i in graph.initializer}
+    target = None
+    for node in graph.node:
+        if (
+            node.op_type == "Gather"
+            and node.input[0] in inits
+            and int(np.prod(inits[node.input[0]].dims)) > 10_000_000
+        ):
+            target = node
+            break
+    if target is None:
+        return model
+    weight_name = target.input[0]
+    init = inits[weight_name]
+    if init.data_type != TensorProto.FLOAT:
+        return model
+    arr = numpy_helper.to_array(init).astype(np.float32)
+    scales = np.maximum(np.max(np.abs(arr), axis=1, keepdims=True) / 127.0, 1e-8).astype(np.float32)
+    quantized = np.clip(np.round(arr / scales), -127, 127).astype(np.int8)
+    q_init = numpy_helper.from_array(quantized, name=weight_name + "_i8")
+    s_init = numpy_helper.from_array(scales.astype(np.float16), name=weight_name + "_scale_f16")
+    for idx, existing in enumerate(graph.initializer):
+        if existing.name == weight_name:
+            graph.initializer[idx].CopyFrom(q_init)
+            break
+    graph.initializer.append(s_init)
+    orig_out = target.output[0]
+    ids_name = target.input[1]
+    q_out = orig_out + "_i8"
+    qf_out = orig_out + "_qf32"
+    sf16_out = orig_out + "_sf16"
+    sf32_out = orig_out + "_sf32"
+    target.input[0] = q_init.name
+    target.output[0] = q_out
+    idx = list(graph.node).index(target)
+    nodes = [
+        helper.make_node("Cast", [q_out], [qf_out], to=TensorProto.FLOAT, name="Cast_emb_i8_f32"),
+        helper.make_node("Gather", [s_init.name, ids_name], [sf16_out], axis=0, name="Gather_emb_scale"),
+        helper.make_node("Cast", [sf16_out], [sf32_out], to=TensorProto.FLOAT, name="Cast_emb_scale_f32"),
+        helper.make_node("Mul", [qf_out, sf32_out], [orig_out], name="Mul_emb_dequant"),
+    ]
+    for offset, node in enumerate(nodes):
+        graph.node.insert(idx + 1 + offset, node)
+    return model
+
+
+def _compress_decoder_fp16(model):
+    from onnx import TensorProto, helper, numpy_helper
+
+    graph = model.graph
+    decoder = _find_decoder_node(graph)
+    inits = {i.name: i for i in graph.initializer}
+    target_names = {name for name in decoder.input if name in inits and inits[name].data_type == TensorProto.FLOAT}
+    if not target_names:
+        return model
+    new_inits = []
+    cast_map = {}
+    for init in graph.initializer:
+        if init.name in target_names:
+            arr = numpy_helper.to_array(init).astype(np.float16)
+            fp16_name = init.name + "_fp16"
+            new_inits.append(numpy_helper.from_array(arr, name=fp16_name))
+            cast_map[init.name] = fp16_name
+        else:
+            new_inits.append(init)
+    del graph.initializer[:]
+    graph.initializer.extend(new_inits)
+    for idx, (orig, fp16_name) in enumerate(cast_map.items()):
+        graph.node.insert(
+            idx,
+            helper.make_node("Cast", [fp16_name], [orig], to=TensorProto.FLOAT, name=f"Cast_{orig}_to_f32"),
+        )
+    return model
+
+
+def to_int8(src: Path, dst: Path, keep_decoder_fp16: bool, per_channel: bool) -> None:
+    import onnx
+    from onnxruntime.quantization import QuantType, quantize_dynamic
+
+    exclude: list[str] = []
+    if keep_decoder_fp16:
+        graph = onnx.load(str(src), load_external_data=False).graph
+        exclude = [_find_decoder_node(graph).name]
+    quantize_dynamic(
+        str(src),
+        str(dst),
+        weight_type=QuantType.QInt8,
+        per_channel=per_channel,
+        op_types_to_quantize=["MatMul", "Gemm"],
+        nodes_to_exclude=exclude,
+    )
+    model = onnx.load(str(dst), load_external_data=True)
+    model = _quantize_embedding_gather_int8(model)
+    if keep_decoder_fp16:
+        model = _compress_decoder_fp16(model)
+    onnx.save(model, str(dst), save_as_external_data=False)
+
+
+def to_nbits(src: Path, dst: Path, bits: int, block_size: int, keep_decoder_fp16: bool) -> None:
+    import onnx
+    from onnxruntime.quantization.matmul_nbits_quantizer import (
+        DefaultWeightOnlyQuantConfig,
+        MatMulNBitsQuantizer,
+    )
+
+    model = onnx.load(str(src), load_external_data=True)
+    exclude = [_find_decoder_node(model.graph).name] if keep_decoder_fp16 else []
+    cfg = DefaultWeightOnlyQuantConfig(block_size=block_size, is_symmetric=True, bits=bits)
+    quantizer = MatMulNBitsQuantizer(model, nodes_to_exclude=exclude, algo_config=cfg)
+    quantizer.process()
+    out_model = _quantize_embedding_gather_int8(quantizer.model.model)
+    if keep_decoder_fp16:
+        out_model = _compress_decoder_fp16(out_model)
+    onnx.save(out_model, str(dst), save_as_external_data=False)
+
+
 def torch_reference(wrapper, snapshot: Path, pooling: dict, texts: list[str], max_length: int):
-    """Full-vocab ShiftedTopK SPLADE as the checkpoint's own pooling.py does it."""
     import torch
     from tokenizers import Tokenizer
 
@@ -221,11 +302,12 @@ def compare(label: str, got: list[np.ndarray], want: list[np.ndarray], top_k: in
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="HF repo id or local snapshot directory")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--precisions", default="fp32,fp16")
-    parser.add_argument("--quantize-decoder", action="store_true", help="also int8 the vocabulary decoder MatMul")
+    parser.add_argument("--precisions", default="fp32,fp16,int8")
+    parser.add_argument("--keep-decoder-fp16", action="store_true")
+    parser.add_argument("--per-channel", action="store_true")
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--skip-check", action="store_true")
     args = parser.parse_args()
@@ -246,7 +328,11 @@ def main() -> int:
     if "fp16" in want:
         to_fp16(fp32, args.out / "model.fp16.onnx")
     if "int8" in want:
-        to_int8(fp32, args.out / "model.int8.onnx", args.quantize_decoder)
+        to_int8(fp32, args.out / "model.int8.onnx", args.keep_decoder_fp16, args.per_channel)
+    if "w8" in want:
+        to_nbits(fp32, args.out / "model.w8.onnx", 8, 128, args.keep_decoder_fp16)
+    if "q4" in want:
+        to_nbits(fp32, args.out / "model.q4.onnx", 4, 32, args.keep_decoder_fp16)
     for p in sorted(args.out.glob("model.*.onnx")):
         print(f"wrote {p} ({p.stat().st_size / 1e6:.1f} MB)")
 
@@ -255,7 +341,7 @@ def main() -> int:
     ref_rows = torch_reference(wrapper, snapshot, pooling, CHECK_TEXTS, args.max_length)
     want_vecs = [fold(r[2].astype(np.float32).copy(), pooling) for r in ref_rows]
     status = 0
-    for prec in ("fp32", "fp16", "int8"):
+    for prec in ("fp32", "fp16", "int8", "w8", "q4"):
         path = args.out / f"model.{prec}.onnx"
         if not path.exists():
             continue

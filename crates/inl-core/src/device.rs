@@ -283,6 +283,13 @@ impl<T: Clone> LoadSlot<T> {
             .map(|slot| slot.is_some())
             .unwrap_or(false)
     }
+
+    pub fn try_get(&self) -> Option<T> {
+        self.value
+            .try_lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned())
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ inl-text.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+parking_lot.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
 rustfft = "6.4"

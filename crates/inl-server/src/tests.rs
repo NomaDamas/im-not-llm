@@ -81,6 +81,7 @@ fn options(dir: &std::path::Path) -> ServeOptions {
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         idle_timeout: None,
+        media_idle_timeout: None,
         max_inputs: 8,
         max_request_bytes: 64 * 1024,
         state_dir: dir.to_path_buf(),
@@ -978,12 +979,26 @@ struct FakeMultimodal {
     seen: StdMutex<Vec<Vec<MultimodalInput>>>,
     modalities: Vec<Modality>,
     timeout: AtomicBool,
+    vision_loaded: AtomicBool,
+    audio_loaded: AtomicBool,
 }
 
 impl FakeMultimodal {
     fn text_and_image() -> Self {
         Self {
             modalities: vec![Modality::Text, Modality::Image],
+            ..Self::default()
+        }
+    }
+
+    fn all_modalities() -> Self {
+        Self {
+            modalities: vec![
+                Modality::Text,
+                Modality::Image,
+                Modality::Video,
+                Modality::Audio,
+            ],
             ..Self::default()
         }
     }
@@ -1020,6 +1035,15 @@ impl MultimodalEngine for FakeMultimodal {
         {
             return Err(InlError::InvalidInput("could not decode the image".into()));
         }
+        if inputs
+            .iter()
+            .any(|input| !input.images.is_empty() || !input.videos.is_empty())
+        {
+            self.vision_loaded.store(true, Ordering::SeqCst);
+        }
+        if inputs.iter().any(|input| !input.audios.is_empty()) {
+            self.audio_loaded.store(true, Ordering::SeqCst);
+        }
         self.seen.lock().unwrap().push(inputs.clone());
         Ok(inputs
             .iter()
@@ -1034,11 +1058,34 @@ impl MultimodalEngine for FakeMultimodal {
     }
 
     async fn unload(&self) -> bool {
+        self.vision_loaded.store(false, Ordering::SeqCst);
+        self.audio_loaded.store(false, Ordering::SeqCst);
         false
     }
 
     fn is_loaded(&self) -> bool {
         true
+    }
+
+    fn loaded_modalities(&self) -> Vec<Modality> {
+        let mut active = vec![Modality::Text];
+        if self.vision_loaded.load(Ordering::SeqCst) {
+            for modality in [Modality::Image, Modality::Video] {
+                if self.modalities.contains(&modality) {
+                    active.push(modality);
+                }
+            }
+        }
+        if self.audio_loaded.load(Ordering::SeqCst) && self.modalities.contains(&Modality::Audio) {
+            active.push(Modality::Audio);
+        }
+        active
+    }
+
+    async fn unload_media(&self) -> bool {
+        let had_vision = self.vision_loaded.swap(false, Ordering::SeqCst);
+        let had_audio = self.audio_loaded.swap(false, Ordering::SeqCst);
+        had_vision || had_audio
     }
 }
 
@@ -1050,9 +1097,13 @@ struct MultimodalHarness {
     _dir: tempfile::TempDir,
 }
 
-async fn spawn_multimodal(engine: FakeMultimodal) -> MultimodalHarness {
+async fn spawn_multimodal_with(
+    engine: FakeMultimodal,
+    tweak: impl FnOnce(&mut ServeOptions),
+) -> MultimodalHarness {
     let dir = tempfile::tempdir().unwrap();
-    let opts = options(dir.path());
+    let mut opts = options(dir.path());
+    tweak(&mut opts);
     let engine = Arc::new(engine);
     let Started::Serving(server) = start_multimodal(engine.clone(), opts).await.unwrap() else {
         panic!("expected a fresh server");
@@ -1072,6 +1123,10 @@ async fn spawn_multimodal(engine: FakeMultimodal) -> MultimodalHarness {
         stopped,
         _dir: dir,
     }
+}
+
+async fn spawn_multimodal(engine: FakeMultimodal) -> MultimodalHarness {
+    spawn_multimodal_with(engine, |_| {}).await
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -1115,6 +1170,94 @@ async fn embed_multimodal_returns_embeddings_model_and_dimensions() {
         .unwrap();
     assert_eq!(health["kind"], "multimodal");
     assert_eq!(health["modalities"], json!(["text", "image"]));
+    assert_eq!(health["loaded_modalities"], json!(["text", "image"]));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn multimodal_loads_media_on_demand_and_unloads_media_independently() {
+    let h = spawn_multimodal(FakeMultimodal::all_modalities()).await;
+    let health_url = format!("{}/health", h.url);
+    let initial: Value = reqwest::get(&health_url)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        initial["modalities"],
+        json!(["text", "image", "video", "audio"])
+    );
+    assert_eq!(initial["loaded_modalities"], json!(["text"]));
+
+    let (status, _) = post(&format!("{}/embed", h.url), json!({"inputs": ["hello"]})).await;
+    assert_eq!(status, 200);
+    let after_text: Value = reqwest::get(&health_url)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(after_text["loaded_modalities"], json!(["text"]));
+
+    let (status, _) = post(
+        &format!("{}/embed_multimodal", h.url),
+        json!({"inputs": [{"images": [b64(&[1, 2, 3])]}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let after_image: Value = reqwest::get(&health_url)
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        after_image["loaded_modalities"],
+        json!(["text", "image", "video"])
+    );
+
+    let (status, body) = post(&format!("{}/admin/unload-media", h.url), json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["unloaded"], true);
+    assert_eq!(body["loaded"], true);
+    assert_eq!(body["loaded_modalities"], json!(["text"]));
+
+    let (status, body) = post(&format!("{}/admin/unload-media", h.url), json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["unloaded"], false);
+    assert_eq!(body["loaded_modalities"], json!(["text"]));
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn media_idle_timeout_unloads_media_towers_while_keeping_text_loaded() {
+    let h = spawn_multimodal_with(FakeMultimodal::all_modalities(), |opts| {
+        opts.media_idle_timeout = Some(Duration::from_millis(80));
+    })
+    .await;
+    let (status, _) = post(
+        &format!("{}/embed_multimodal", h.url),
+        json!({"inputs": [{"images": [b64(&[9, 8])]}]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(h.engine.vision_loaded.load(Ordering::SeqCst));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while h.engine.vision_loaded.load(Ordering::SeqCst) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!h.engine.vision_loaded.load(Ordering::SeqCst));
+
+    let health: Value = reqwest::get(format!("{}/health", h.url))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["loaded"], true);
+    assert_eq!(health["loaded_modalities"], json!(["text"]));
     h.shutdown().await;
 }
 

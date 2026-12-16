@@ -73,6 +73,7 @@ fn options() -> ServeOptions {
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         idle_timeout: None,
+        media_idle_timeout: None,
         max_inputs: 8,
         max_request_bytes: 8 * 1024 * 1024,
         state_dir: state_dir(),

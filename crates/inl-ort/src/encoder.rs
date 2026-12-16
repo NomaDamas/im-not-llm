@@ -36,28 +36,28 @@ fn ort_error(what: &str, error: impl std::fmt::Display) -> InlError {
 }
 
 #[cfg(feature = "cuda")]
-fn cuda_available() -> bool {
+pub(crate) fn cuda_available() -> bool {
     use ort::ep::ExecutionProvider;
     ort::ep::CUDA::default().is_available().unwrap_or(false)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn cuda_available() -> bool {
+pub(crate) fn cuda_available() -> bool {
     false
 }
 
 #[cfg(feature = "directml")]
-fn directml_available() -> bool {
+pub(crate) fn directml_available() -> bool {
     use ort::ep::ExecutionProvider;
     ort::ep::DirectML::default().is_available().unwrap_or(false)
 }
 
 #[cfg(not(feature = "directml"))]
-fn directml_available() -> bool {
+pub(crate) fn directml_available() -> bool {
     false
 }
 
-fn build_session(
+pub(crate) fn build_session(
     path: &std::path::Path,
     provider: Provider,
     intra_threads: Option<usize>,
