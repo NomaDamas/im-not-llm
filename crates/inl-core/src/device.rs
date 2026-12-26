@@ -208,6 +208,101 @@ pub fn device_kind(label: &str) -> &'static str {
     }
 }
 
+pub const CPU_THREADS_ENV: &str = "INL_CPU_THREADS";
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+pub fn host_memory_bytes() -> Option<u64> {
+    extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            oldp: *mut std::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const std::ffi::c_void,
+            newlen: usize,
+        ) -> std::ffi::c_int;
+    }
+    let mut memsize: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    let name = c"hw.memsize";
+    // SAFETY: `name` is a valid NUL-terminated C string and `memsize`/`size` match the u64 output buffer.
+    let status = unsafe {
+        sysctlbyname(
+            name.as_ptr(),
+            (&mut memsize as *mut u64).cast::<std::ffi::c_void>(),
+            &mut size,
+            std::ptr::null(),
+            0,
+        )
+    };
+    (status == 0 && memsize > 0).then_some(memsize)
+}
+
+#[cfg(target_os = "linux")]
+pub fn host_memory_bytes() -> Option<u64> {
+    let contents = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in contents.lines() {
+        let rest = line.strip_prefix("MemTotal:")?.trim();
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return kib.checked_mul(1024);
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn host_memory_bytes() -> Option<u64> {
+    None
+}
+
+pub fn default_cpu_intra_threads_for(logical_cores: usize, total_ram_bytes: Option<u64>) -> usize {
+    let cores = logical_cores.max(1);
+    let low_ram = total_ram_bytes.is_some_and(|bytes| bytes <= 8 * GIB);
+    if cores <= 2 || low_ram {
+        return (cores / 2).clamp(1, 2);
+    }
+    if cores <= 4 {
+        return 2;
+    }
+    (cores / 2).clamp(2, 4)
+}
+
+pub fn default_cpu_intra_threads() -> usize {
+    if let Ok(raw) = std::env::var(CPU_THREADS_ENV) {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed > 0 {
+                return parsed;
+            }
+        }
+    }
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    default_cpu_intra_threads_for(cores, host_memory_bytes())
+}
+
+pub fn default_server_worker_threads_for(
+    logical_cores: usize,
+    total_ram_bytes: Option<u64>,
+) -> usize {
+    let cores = logical_cores.max(1);
+    let low_ram = total_ram_bytes.is_some_and(|bytes| bytes <= 8 * GIB);
+    if cores <= 2 || low_ram {
+        1
+    } else if cores <= 8 {
+        2
+    } else {
+        (cores / 4).clamp(2, 4)
+    }
+}
+
+pub fn default_server_worker_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    default_server_worker_threads_for(cores, host_memory_bytes())
+}
+
 pub const CPU_BATCH_TIMEOUT: Duration = Duration::from_secs(900);
 
 pub fn effective_batch_timeout(configured: Duration, explicit: bool, on_cpu: bool) -> Duration {
@@ -405,5 +500,23 @@ mod tests {
         assert!(failed.is_err());
         assert!(!slot.is_loaded());
         assert_eq!(slot.get_or_load(|| async { Ok(7) }).await.unwrap(), 7);
+    }
+
+    #[test]
+    fn cpu_thread_defaults_stay_bounded_on_low_and_high_spec_hosts() {
+        assert_eq!(default_cpu_intra_threads_for(1, Some(4 * GIB)), 1);
+        assert_eq!(default_cpu_intra_threads_for(2, Some(8 * GIB)), 1);
+        assert_eq!(default_cpu_intra_threads_for(4, Some(8 * GIB)), 2);
+        assert_eq!(default_cpu_intra_threads_for(8, Some(8 * GIB)), 2);
+        assert_eq!(default_cpu_intra_threads_for(4, Some(16 * GIB)), 2);
+        assert_eq!(default_cpu_intra_threads_for(8, Some(16 * GIB)), 4);
+        assert_eq!(default_cpu_intra_threads_for(16, Some(64 * GIB)), 4);
+
+        assert_eq!(default_server_worker_threads_for(2, Some(8 * GIB)), 1);
+        assert_eq!(default_server_worker_threads_for(8, Some(8 * GIB)), 1);
+        assert_eq!(default_server_worker_threads_for(4, Some(16 * GIB)), 2);
+        assert_eq!(default_server_worker_threads_for(8, Some(16 * GIB)), 2);
+        assert_eq!(default_server_worker_threads_for(16, Some(64 * GIB)), 4);
+        assert_eq!(default_server_worker_threads_for(64, Some(128 * GIB)), 4);
     }
 }

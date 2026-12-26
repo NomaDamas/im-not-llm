@@ -45,6 +45,7 @@ impl DenseEngine for FakeEngine {
     }
 
     async fn embed(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
+        self.loaded.store(true, Ordering::SeqCst);
         if self.timeout.load(Ordering::SeqCst) {
             return Err(InlError::Timeout("native embedding batch stuck".into()));
         }
@@ -81,6 +82,7 @@ fn options(dir: &std::path::Path) -> ServeOptions {
         host: "127.0.0.1".parse().unwrap(),
         port: 0,
         idle_timeout: None,
+        model_idle_timeout: None,
         media_idle_timeout: None,
         max_inputs: 8,
         max_request_bytes: 64 * 1024,
@@ -1630,11 +1632,55 @@ async fn a_wedged_late_pass_shuts_the_server_down() {
 #[test]
 fn a_server_has_no_idle_timeout_unless_one_is_asked_for() {
     assert_eq!(DEFAULT_IDLE_TIMEOUT_SECONDS, 0);
+    assert_eq!(DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS, 0);
     assert_eq!(
         idle_timeout_from_seconds(DEFAULT_IDLE_TIMEOUT_SECONDS),
         None
     );
     assert_eq!(idle_timeout_from_seconds(30), Some(Duration::from_secs(30)));
+}
+
+#[tokio::test]
+async fn model_idle_timeout_unloads_weights_and_reloads_on_next_request() {
+    let h = spawn_with(FakeEngine::loaded(), |opts| {
+        opts.model_idle_timeout = Some(Duration::from_millis(80));
+    })
+    .await;
+    assert!(h.engine.is_loaded());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while h.engine.is_loaded() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!h.engine.is_loaded());
+    let (status, _) = post(&format!("{}/embed", h.url), json!({"inputs": ["hello"]})).await;
+    assert_eq!(status, 200);
+    assert!(h.engine.is_loaded());
+    h.stop.notify_one();
+    h.stopped.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn prune_stale_serve_dirs_cleans_dead_dirs_and_keeps_live_server() {
+    let root = tempfile::tempdir().unwrap();
+    let dead = root.path().join("dead-instance");
+    std::fs::create_dir_all(&dead).unwrap();
+    std::fs::write(dead.join("lock"), "").unwrap();
+    std::fs::write(dead.join("port"), "59999\n").unwrap();
+    std::fs::write(dead.join("pid"), "999999\n").unwrap();
+
+    let live_dir = root.path().join("live-instance");
+    let live = start_in(&live_dir, 0).await;
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let signal = stop.clone();
+    let task = tokio::spawn(async move { live.run_until(async move { signal.notified().await }).await });
+
+    let cleaned = prune_stale_serve_dirs(root.path(), None, Duration::from_secs(0));
+    assert_eq!(cleaned, 1);
+    assert!(!dead.exists());
+    assert!(live_dir.join("port").exists());
+
+    stop.notify_one();
+    task.await.unwrap().unwrap();
 }
 
 async fn start_in(dir: &std::path::Path, port: u16) -> Server {

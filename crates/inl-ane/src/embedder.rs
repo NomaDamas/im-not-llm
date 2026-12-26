@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokenizers::{PostProcessor, Tokenizer, TruncationDirection};
+use tokio::sync::OnceCell;
 
 pub const DEFAULT_MAX_LENGTH: usize = 2048;
 pub const DEFAULT_TIMEOUT_SECONDS: u64 = 120;
@@ -71,6 +72,7 @@ pub(crate) struct Ane {
     with_vision: bool,
     audio_package: Option<String>,
     pub(crate) slot: LoadSlot<Arc<Loaded>>,
+    tokenizer: OnceCell<(Tokenizer, usize)>,
     pub(crate) gate: tokio::sync::Mutex<()>,
 }
 
@@ -189,6 +191,7 @@ impl Ane {
             with_vision,
             audio_package,
             slot: LoadSlot::new(),
+            tokenizer: OnceCell::new(),
             gate: tokio::sync::Mutex::new(()),
         })
     }
@@ -227,12 +230,53 @@ impl Ane {
         })
     }
 
-    async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
-        let loaded = self.loaded().await?;
-        let texts = texts.to_vec();
-        tokio::task::spawn_blocking(move || loaded.token_counts(&texts))
+    async fn tokenizer(&self) -> Result<&(Tokenizer, usize)> {
+        self.tokenizer
+            .get_or_try_init(|| async {
+                let id = self.options.id.clone();
+                let cache_dir = self.options.cache_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let cache = model_cache_dir(cache_dir.as_deref());
+                    let package = package::resolve(&id, cache, false)?;
+                    let mut tokenizer = Tokenizer::from_file(package.path("tokenizer.json"))
+                        .map_err(|error| {
+                            InlError::Inference(format!("ANE tokenizer parse failed: {error}"))
+                        })?;
+                    tokenizer
+                        .with_truncation(None)
+                        .map_err(|error| InlError::Inference(format!("ANE tokenizer: {error}")))?;
+                    tokenizer.with_padding(None);
+                    let specials = tokenizer
+                        .get_post_processor()
+                        .map_or(0, |processor| processor.added_tokens(false));
+                    Ok((tokenizer, specials))
+                })
+                .await
+                .map_err(|error| {
+                    InlError::Inference(format!("ANE tokenizer join failed: {error}"))
+                })?
+            })
             .await
-            .map_err(|error| InlError::Inference(format!("ANE tokenizer join failed: {error}")))?
+    }
+
+    async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
+        let (tokenizer, specials) = self.tokenizer().await?;
+        let tokenizer = tokenizer.clone();
+        let specials = *specials;
+        let texts = texts.to_vec();
+        tokio::task::spawn_blocking(move || {
+            texts
+                .iter()
+                .map(|text| {
+                    tokenizer
+                        .encode(text.as_str(), false)
+                        .map(|encoding| encoding.len() + specials)
+                        .map_err(|error| InlError::Inference(format!("ANE tokenizer: {error}")))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|error| InlError::Inference(format!("ANE tokenizer join failed: {error}")))?
     }
 
     async fn vectors(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
@@ -400,18 +444,6 @@ impl Loaded {
                     return Err(InlError::InvalidInput("a text with no tokens".into()));
                 }
                 Ok(ids)
-            })
-            .collect()
-    }
-
-    fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
-        texts
-            .iter()
-            .map(|text| {
-                self.tokenizer
-                    .encode(text.as_str(), false)
-                    .map(|encoding| encoding.len() + self.specials)
-                    .map_err(|error| InlError::Inference(format!("ANE tokenizer: {error}")))
             })
             .collect()
     }

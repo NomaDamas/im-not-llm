@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokenizers::Tokenizer;
+use tokio::sync::OnceCell;
 
 pub const DEFAULT_MODEL_ID: &str = "perplexity-ai/pplx-embed-v2-late-0.6b";
 
@@ -131,6 +132,23 @@ impl Loaded {
     }
 }
 
+struct TokenizerOnly {
+    tokenizer: Tokenizer,
+    query_prompt: String,
+    query_length: usize,
+    document_prompt: String,
+    document_length: usize,
+}
+
+impl TokenizerOnly {
+    fn prompt_and_length(&self, task: Task) -> (&str, usize) {
+        match task {
+            Task::Query => (&self.query_prompt, self.query_length),
+            Task::Document => (&self.document_prompt, self.document_length),
+        }
+    }
+}
+
 pub struct LateEncoder {
     model_id: String,
     device: DeviceSpec,
@@ -142,6 +160,7 @@ pub struct LateEncoder {
     batch_timeout_explicit: bool,
     cache_dir: Option<PathBuf>,
     inner: LoadSlot<Arc<Loaded>>,
+    tokenizer: OnceCell<Arc<TokenizerOnly>>,
     gate: Arc<tokio::sync::Mutex<()>>,
     forward: Arc<Mutex<()>>,
 }
@@ -183,9 +202,54 @@ impl LateEncoder {
             batch_timeout_explicit: options.per_batch_timeout_seconds.is_some(),
             cache_dir: options.cache_dir,
             inner: LoadSlot::new(),
+            tokenizer: OnceCell::new(),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             forward: Arc::new(Mutex::new(())),
         })
+    }
+
+    async fn tokenizer_only(&self) -> Result<Arc<TokenizerOnly>> {
+        self.tokenizer
+            .get_or_try_init(|| async {
+                let model_id = self.model_id.clone();
+                let max_length = self.max_length;
+                let cache_dir = self.cache_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let source =
+                        ModelSource::resolve(&model_id, model_cache_dir(cache_dir.as_deref()))?;
+                    let config = Config::parse(&std::fs::read(source.fetch("config.json")?)?)?;
+                    let st: StConfig = read_json(&source, "sentence_bert_config.json")?;
+                    let prompts =
+                        read_json::<StModelConfig>(&source, "config_sentence_transformers.json")?
+                            .prompts;
+                    let fallback = st.max_seq_length.unwrap_or(config.max_position_embeddings);
+                    let cap = |length: Option<usize>| {
+                        length
+                            .unwrap_or(fallback)
+                            .min(max_length.unwrap_or(usize::MAX))
+                            .min(config.max_position_embeddings)
+                    };
+                    let mut tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
+                        .map_err(|error| load_error("tokenizer parse failed", &error))?;
+                    tokenizer.with_padding(None);
+                    tokenizer
+                        .with_truncation(None)
+                        .map_err(|error| load_error("tokenizer setup failed", &error))?;
+                    Ok(Arc::new(TokenizerOnly {
+                        tokenizer,
+                        query_prompt: prompts.query.unwrap_or_default(),
+                        query_length: cap(st.query_length),
+                        document_prompt: prompts.document.unwrap_or_default(),
+                        document_length: cap(st.document_length),
+                    }))
+                })
+                .await
+                .map_err(|error| {
+                    InlError::Inference(format!("native late tokenizer join failed: {error}"))
+                })?
+            })
+            .await
+            .map(Arc::clone)
     }
 
     async fn loaded(&self) -> Result<Arc<Loaded>> {
@@ -677,13 +741,30 @@ impl LateEngine for LateEncoder {
     }
 
     async fn token_counts(&self, texts: &[String], task: Task) -> Result<Vec<usize>> {
-        let loaded = self.loaded().await?;
-        Ok(self
-            .tokenize(&loaded, texts.to_vec(), task)
-            .await?
-            .iter()
-            .map(Vec::len)
-            .collect())
+        let tok = self.tokenizer_only().await?;
+        let texts = texts.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let (prompt, length) = tok.prompt_and_length(task);
+            texts
+                .iter()
+                .map(|text| {
+                    let count = tok
+                        .tokenizer
+                        .encode(format!("{prompt}{text}"), true)
+                        .map_err(|error| {
+                            InlError::Inference(format!(
+                                "native late tokenizer encode failed: {error}"
+                            ))
+                        })?
+                        .len();
+                    Ok(count.min(length))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|error| {
+            InlError::Inference(format!("native late tokenize join failed: {error}"))
+        })?
     }
 
     async fn encode(&self, texts: Vec<String>, task: Task) -> Result<Vec<MultiVector>> {
