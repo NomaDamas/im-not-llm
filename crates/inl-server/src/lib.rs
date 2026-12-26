@@ -581,8 +581,12 @@ pub fn prune_stale_serve_dirs(
             .and_then(|ts| now.duration_since(ts).ok())
             .is_some_and(|age| age >= max_age);
         let dir_only_dead = !pref_path.exists() || expired;
+        #[cfg(windows)]
         drop(lock_file);
-        if (dir_only_dead && std::fs::remove_dir_all(&state_dir).is_ok()) || removed_stale_file {
+        let dir_removed = dir_only_dead && std::fs::remove_dir_all(&state_dir).is_ok();
+        #[cfg(not(windows))]
+        drop(lock_file);
+        if dir_removed || removed_stale_file {
             cleaned += 1;
         }
     }
