@@ -22,7 +22,7 @@ inl-sparse = { path = "crates/inl-sparse", version = "0.1.4" }
 inl-late = { path = "crates/inl-late", version = "0.1.1" }
 inl-vision = { path = "crates/inl-vision", version = "0.1.2" }
 inl-stt = { path = "crates/inl-stt", version = "0.1.0" }
-inl-server = { path = "crates/inl-server", version = "0.4.4", default-features = false }
+inl-server = { path = "crates/inl-server", version = "0.4.5", default-features = false }
 inl-ane = { path = "crates/inl-ane", version = "0.2.1" }
 inl-ort = { path = "crates/inl-ort", version = "0.1.2" }
 anyhow = "1"

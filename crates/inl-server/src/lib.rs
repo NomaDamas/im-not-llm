@@ -543,14 +543,6 @@ pub fn prune_stale_serve_dirs(
         }
         let lock_path = state_dir.join("lock");
         let pref_path = state_dir.join(PREFERRED_PORT_FILE);
-        let has_marker = lock_path.exists()
-            || pref_path.exists()
-            || state_dir.join("port").exists()
-            || state_dir.join("pid").exists()
-            || state_dir.join("host").exists();
-        if !has_marker {
-            continue;
-        }
         let lock_file = if lock_path.exists() {
             let Ok(file) = std::fs::OpenOptions::new()
                 .read(true)
@@ -564,6 +556,10 @@ pub fn prune_stale_serve_dirs(
             }
             Some(file)
         } else {
+            let has_live_endpoints = state_dir.join("port").exists() || state_dir.join("host").exists();
+            if has_live_endpoints || !pref_path.exists() {
+                continue;
+            }
             None
         };
         let mut removed_stale_file = false;
