@@ -43,7 +43,11 @@ const BODY_BUDGET_EXEMPT_DIVISOR: usize = 128;
 
 pub const DEFAULT_IDLE_TIMEOUT_SECONDS: u64 = 0;
 
+pub const DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS: u64 = 0;
+
 pub const DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS: u64 = 300;
+
+const STALE_SERVE_DIR_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub fn idle_timeout_from_seconds(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
@@ -265,6 +269,7 @@ pub struct ServeOptions {
     pub host: IpAddr,
     pub port: u16,
     pub idle_timeout: Option<Duration>,
+    pub model_idle_timeout: Option<Duration>,
     pub media_idle_timeout: Option<Duration>,
     pub max_inputs: usize,
     pub max_request_bytes: usize,
@@ -373,6 +378,7 @@ pub struct Server {
     state: Arc<AppState>,
     files: StateFiles,
     idle_timeout: Option<Duration>,
+    model_idle_timeout: Option<Duration>,
     media_idle_timeout: Option<Duration>,
     max_request_bytes: usize,
 }
@@ -394,6 +400,7 @@ struct AppState {
     requests_total: AtomicU64,
     in_flight: AtomicUsize,
     last_activity: Mutex<Instant>,
+    activity: tokio::sync::Notify,
     last_media_activity: Mutex<Option<Instant>>,
     media_activity: tokio::sync::Notify,
     count_lane: tokio::sync::Mutex<()>,
@@ -515,11 +522,83 @@ pub struct FoundInstance {
     pub health: Health,
 }
 
+pub fn prune_stale_serve_dirs(
+    serve_root: &Path,
+    skip_instance: Option<&str>,
+    max_age: Duration,
+) -> usize {
+    use fs2::FileExt;
+    let Ok(entries) = std::fs::read_dir(serve_root) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut cleaned = 0usize;
+    for entry in entries.flatten() {
+        let state_dir = entry.path();
+        if !state_dir.is_dir() {
+            continue;
+        }
+        if skip_instance.is_some_and(|skip| entry.file_name().to_str() == Some(skip)) {
+            continue;
+        }
+        let lock_path = state_dir.join("lock");
+        let pref_path = state_dir.join(PREFERRED_PORT_FILE);
+        let has_marker = lock_path.exists()
+            || pref_path.exists()
+            || state_dir.join("port").exists()
+            || state_dir.join("pid").exists()
+            || state_dir.join("host").exists();
+        if !has_marker {
+            continue;
+        }
+        let lock_file = if lock_path.exists() {
+            let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            else {
+                continue;
+            };
+            if file.try_lock_exclusive().is_err() {
+                continue;
+            }
+            Some(file)
+        } else {
+            None
+        };
+        let mut removed_stale_file = false;
+        for name in ["port", "host", "pid"] {
+            let p = state_dir.join(name);
+            if p.exists() && std::fs::remove_file(&p).is_ok() {
+                removed_stale_file = true;
+            }
+        }
+        let expired = std::fs::metadata(&pref_path)
+            .or_else(|_| std::fs::metadata(&lock_path))
+            .or_else(|_| std::fs::metadata(&state_dir))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|ts| now.duration_since(ts).ok())
+            .is_some_and(|age| age >= max_age);
+        let dir_only_dead = !pref_path.exists() || expired;
+        #[cfg(windows)]
+        drop(lock_file);
+        let dir_removed = dir_only_dead && std::fs::remove_dir_all(&state_dir).is_ok();
+        #[cfg(not(windows))]
+        drop(lock_file);
+        if dir_removed || removed_stale_file {
+            cleaned += 1;
+        }
+    }
+    cleaned
+}
+
 pub async fn find_instances(
     serve_root: &Path,
     model: &str,
     kind: EngineKind,
 ) -> Vec<FoundInstance> {
+    let _ = prune_stale_serve_dirs(serve_root, None, STALE_SERVE_DIR_MAX_AGE);
     let Ok(entries) = std::fs::read_dir(serve_root) else {
         return Vec::new();
     };
@@ -592,6 +671,14 @@ pub async fn start_transcribe(
 
 async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> {
     std::fs::create_dir_all(&options.state_dir)?;
+    let default_root = cache_root().join("serve");
+    if options.state_dir.parent() == Some(default_root.as_path()) {
+        let _ = prune_stale_serve_dirs(
+            &default_root,
+            Some(&options.instance),
+            STALE_SERVE_DIR_MAX_AGE,
+        );
+    }
     let lock = acquire_or_adopt(&options).await?;
     let lock = match lock {
         Ok(lock) => lock,
@@ -624,6 +711,7 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         requests_total: AtomicU64::new(0),
         in_flight: AtomicUsize::new(0),
         last_activity: Mutex::new(Instant::now()),
+        activity: tokio::sync::Notify::new(),
         last_media_activity: Mutex::new(None),
         media_activity: tokio::sync::Notify::new(),
         count_lane: tokio::sync::Mutex::new(()),
@@ -641,6 +729,7 @@ async fn start_engine(engine: Engine, options: ServeOptions) -> Result<Started> 
         state,
         files,
         idle_timeout: options.idle_timeout,
+        model_idle_timeout: options.model_idle_timeout,
         media_idle_timeout: options.media_idle_timeout,
         max_request_bytes: options.max_request_bytes.max(1),
     }))
@@ -746,6 +835,7 @@ impl AppState {
 
     fn touch(&self) {
         *self.last_activity.lock().expect("activity lock") = Instant::now();
+        self.activity.notify_one();
     }
 
     fn touch_media(&self) {
@@ -801,10 +891,17 @@ impl Server {
             state,
             files,
             idle_timeout,
+            model_idle_timeout,
             media_idle_timeout,
             max_request_bytes,
         } = self;
         let router = router(Arc::clone(&state), max_request_bytes);
+        let model_reaper = model_idle_timeout.map(|timeout| {
+            let watched = Arc::clone(&state);
+            tokio::spawn(async move {
+                reap_idle_model(&watched, timeout).await;
+            })
+        });
         let media_reaper = media_idle_timeout
             .filter(|_| state.kind == EngineKind::Multimodal)
             .map(|timeout| {
@@ -848,11 +945,37 @@ impl Server {
                 StopReason::Signal
             }
         };
+        if let Some(reaper) = model_reaper {
+            reaper.abort();
+        }
         if let Some(reaper) = media_reaper {
             reaper.abort();
         }
         drop(files);
         Ok(reason)
+    }
+}
+
+async fn reap_idle_model(state: &AppState, timeout: Duration) {
+    loop {
+        if !state.engine.is_loaded() {
+            state.activity.notified().await;
+            continue;
+        }
+        let last = *state.last_activity.lock().expect("activity lock");
+        let deadline = last + timeout;
+        tokio::select! {
+            () = tokio::time::sleep_until(deadline) => {}
+            () = state.activity.notified() => continue,
+        }
+        if state.in_flight.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(timeout.min(Duration::from_millis(50))).await;
+            continue;
+        }
+        let current = *state.last_activity.lock().expect("activity lock");
+        if current.elapsed() >= timeout && state.engine.is_loaded() {
+            state.engine.unload().await;
+        }
     }
 }
 

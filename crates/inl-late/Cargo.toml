@@ -1,7 +1,7 @@
 [package]
 name = "inl-late"
 description = "Late-interaction (multi-vector) text encoders: Qwen3.5 MultiVectorEncoder (pplx-embed-v2-late) on candle"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

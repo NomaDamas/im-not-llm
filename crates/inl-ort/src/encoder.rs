@@ -4,7 +4,7 @@ use crate::options::{
 };
 use crate::pooling::{build_inputs, pool_max_logits, restore_order};
 use async_trait::async_trait;
-use inl_core::device::{model_cache_dir, LoadSlot};
+use inl_core::device::{default_cpu_intra_threads, model_cache_dir, LoadSlot};
 use inl_core::hub::ModelSource;
 use inl_core::{EngineInfo, InlError, Modality, Result};
 use inl_sparse::modernbert::SpladePooling;
@@ -15,6 +15,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 use std::sync::{Arc, Mutex};
 use tokenizers::{Tokenizer, TruncationParams};
+use tokio::sync::OnceCell;
 
 struct Loaded {
     session: Mutex<Session>,
@@ -29,6 +30,7 @@ struct Loaded {
 pub struct OrtSparseEncoder {
     options: OrtSparseOptions,
     inner: LoadSlot<Arc<Loaded>>,
+    tokenizer: OnceCell<Tokenizer>,
 }
 
 fn ort_error(what: &str, error: impl std::fmt::Display) -> InlError {
@@ -85,16 +87,15 @@ pub(crate) fn build_session(
             }
         }
         Provider::Cpu => {
+            let threads = intra_threads.unwrap_or_else(default_cpu_intra_threads);
             builder = builder
                 .with_memory_pattern(false)?
                 .with_inter_threads(1)?
+                .with_intra_threads(threads)?
                 .with_config_entry("session.intra_op.allow_spinning", "0")?
                 .with_execution_providers([ort::ep::CPU::default()
                     .with_arena_allocator(false)
                     .build()])?;
-            if let Some(threads) = intra_threads {
-                builder = builder.with_intra_threads(threads)?;
-            }
         }
     }
     builder.commit_from_file(path)
@@ -106,7 +107,29 @@ impl OrtSparseEncoder {
         Ok(Self {
             options,
             inner: LoadSlot::new(),
+            tokenizer: OnceCell::new(),
         })
+    }
+
+    async fn tokenizer(&self) -> Result<&Tokenizer> {
+        self.tokenizer
+            .get_or_try_init(|| async {
+                let id = self.options.id.clone();
+                let cache_dir = self.options.cache_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let source = ModelSource::resolve(&id, model_cache_dir(cache_dir.as_deref()))?;
+                    let mut tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
+                        .map_err(|error| ort_error("tokenizer parse failed", error))?;
+                    tokenizer.with_padding(None);
+                    tokenizer
+                        .with_truncation(None)
+                        .map_err(|error| ort_error("tokenizer setup failed", error))?;
+                    Ok(tokenizer)
+                })
+                .await
+                .map_err(|error| ort_error("tokenizer join failed", error))?
+            })
+            .await
     }
 
     fn execution_plan(&self) -> Result<ExecutionPlan> {
@@ -341,14 +364,10 @@ impl SparseEngine for OrtSparseEncoder {
     }
 
     async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
-        let loaded = self.loaded().await?;
+        let tokenizer = self.tokenizer().await?.clone();
         let texts = texts.to_vec();
         tokio::task::spawn_blocking(move || {
-            let mut counter = loaded.tokenizer.clone();
-            counter
-                .with_truncation(None)
-                .map_err(|error| ort_error("tokenizer setup failed", error))?;
-            Ok(tokenize_all(&counter, &texts)?
+            Ok(tokenize_all(&tokenizer, &texts)?
                 .iter()
                 .map(Vec::len)
                 .collect())
@@ -367,5 +386,29 @@ impl SparseEngine for OrtSparseEncoder {
 
     fn is_loaded(&self) -> bool {
         self.inner.is_loaded()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ort_sparse_token_counts_does_not_load_onnx_session() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let tokenizer_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../inl-sparse/tests/fixtures/tiny_splade/tokenizer.json");
+        std::fs::copy(&tokenizer_src, model_dir.path().join("tokenizer.json")).unwrap();
+        let encoder = OrtSparseEncoder::new(
+            OrtSparseOptions::default().with_id(model_dir.path().display().to_string()),
+        )
+        .unwrap();
+        assert!(!encoder.is_loaded());
+        let counts = SparseEngine::token_counts(&encoder, &["hello world".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(counts.len(), 1);
+        assert!(counts[0] > 0);
+        assert!(!encoder.is_loaded());
     }
 }

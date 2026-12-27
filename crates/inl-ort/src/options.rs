@@ -325,7 +325,9 @@ pub fn plan_with_availability(
 
     let precisions = match (precision, provider) {
         (OrtPrecision::Auto, p) if p.is_gpu() => vec![OrtPrecision::Fp16, OrtPrecision::Fp32],
-        (OrtPrecision::Auto, Provider::Cpu) => vec![OrtPrecision::Fp32, OrtPrecision::Fp16],
+        (OrtPrecision::Auto, Provider::Cpu) => {
+            vec![OrtPrecision::W8, OrtPrecision::Fp32, OrtPrecision::Fp16]
+        }
         (explicit, _) => vec![explicit],
     };
 
@@ -433,7 +435,10 @@ mod tests {
         let cpu = plan(OrtDevice::Auto, OrtPrecision::Auto, false).unwrap();
         assert_eq!(cpu.provider, Provider::Cpu);
         assert_eq!(cpu.providers, vec![Provider::Cpu]);
-        assert_eq!(cpu.precisions, vec![OrtPrecision::Fp32, OrtPrecision::Fp16]);
+        assert_eq!(
+            cpu.precisions,
+            vec![OrtPrecision::W8, OrtPrecision::Fp32, OrtPrecision::Fp16]
+        );
         assert!(!cpu.precisions.contains(&OrtPrecision::Int8));
         assert_eq!(
             cpu.fallback, None,
@@ -510,7 +515,7 @@ mod tests {
         assert_eq!(plan.provider, Provider::Cpu);
         assert_eq!(
             plan.precisions,
-            vec![OrtPrecision::Fp32, OrtPrecision::Fp16]
+            vec![OrtPrecision::W8, OrtPrecision::Fp32, OrtPrecision::Fp16]
         );
         assert_eq!(plan.fallback, None);
     }

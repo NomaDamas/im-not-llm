@@ -14,11 +14,14 @@ const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
 
 use clap::{Args, Parser, Subcommand};
 use engines::EngineArgs;
-use inl_core::{device::DeviceSpec, InlError, Result};
+use inl_core::device::{
+    default_cpu_intra_threads, default_server_worker_threads, DeviceSpec, CPU_THREADS_ENV,
+};
+use inl_core::{InlError, Result};
 use inl_server::{
     idle_timeout_from_seconds, parse_loopback_host, Daemon, DaemonClient, EngineKind, ServeOptions,
     StopReason, DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_MAX_INPUTS, DEFAULT_MAX_REQUEST_BYTES,
-    DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS,
+    DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS, DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -64,10 +67,21 @@ struct ServeArgs {
     idle_timeout: u64,
     #[arg(
         long,
+        default_value_t = DEFAULT_MODEL_IDLE_TIMEOUT_SECONDS,
+        help = "Seconds without a request before unloading model weights while keeping the HTTP server alive (0 disables)."
+    )]
+    model_idle_timeout: u64,
+    #[arg(
+        long,
         default_value_t = DEFAULT_MEDIA_IDLE_TIMEOUT_SECONDS,
         help = "Seconds without a media request before unloading vision/audio towers (0 disables)."
     )]
     media_idle_timeout: u64,
+    #[arg(
+        long,
+        help = "CPU thread cap for ONNX Runtime and Candle CPU inference (defaults to a hardware-aware cap)."
+    )]
+    cpu_threads: Option<usize>,
     /// Most inputs accepted in one request (larger requests get 413).
     #[arg(long, default_value_t = DEFAULT_MAX_INPUTS)]
     max_inputs: usize,
@@ -259,7 +273,18 @@ fn main() -> ExitCode {
         libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
     }
     let cli = Cli::parse();
+    if let Commands::Serve(ref args) = cli.command {
+        if let Some(threads) = args.cpu_threads.filter(|&n| n > 0) {
+            std::env::set_var(CPU_THREADS_ENV, threads.to_string());
+            if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+                std::env::set_var("RAYON_NUM_THREADS", threads.to_string());
+            }
+        } else if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            std::env::set_var("RAYON_NUM_THREADS", default_cpu_intra_threads().to_string());
+        }
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(default_server_worker_threads())
         .enable_all()
         .build()
         .expect("tokio runtime");
@@ -295,6 +320,7 @@ async fn serve(args: ServeArgs) -> Result<ExitCode> {
         host,
         port: args.port,
         idle_timeout: idle_timeout_from_seconds(args.idle_timeout),
+        model_idle_timeout: idle_timeout_from_seconds(args.model_idle_timeout),
         media_idle_timeout: idle_timeout_from_seconds(args.media_idle_timeout),
         max_inputs: args.max_inputs.max(1),
         max_request_bytes: args.max_request_bytes.max(1),

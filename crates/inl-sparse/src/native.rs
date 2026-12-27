@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokenizers::{Tokenizer, TruncationParams};
+use tokio::sync::OnceCell;
 
 pub const DEFAULT_MODEL_ID: &str = "nlpai-lab/KURE-Sparse-nano";
 
@@ -139,6 +140,7 @@ pub struct SparseEncoder {
     query_prefix: Option<String>,
     passage_prefix: Option<String>,
     inner: LoadSlot<Arc<Loaded>>,
+    tokenizer: OnceCell<(Tokenizer, usize)>,
     gate: Arc<tokio::sync::Mutex<()>>,
     forward: Arc<Mutex<()>>,
 }
@@ -177,9 +179,39 @@ impl SparseEncoder {
             query_prefix: options.query_prefix,
             passage_prefix: options.passage_prefix,
             inner: LoadSlot::new(),
+            tokenizer: OnceCell::new(),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             forward: Arc::new(Mutex::new(())),
         })
+    }
+
+    async fn tokenizer(&self) -> Result<&(Tokenizer, usize)> {
+        self.tokenizer
+            .get_or_try_init(|| async {
+                let model_id = self.model_id.clone();
+                let max_length = self.max_length;
+                let cache_dir = self.cache_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let source =
+                        ModelSource::resolve(&model_id, model_cache_dir(cache_dir.as_deref()))?;
+                    let config_bytes = std::fs::read(source.fetch("config.json")?)?;
+                    let config: ModernBertConfig = serde_json::from_slice(&config_bytes)
+                        .map_err(|error| load_error("config.json is not a ModernBERT config", &error))?;
+                    let positions = max_length.min(config.max_position_embeddings);
+                    let mut tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
+                        .map_err(|error| load_error("tokenizer parse failed", &error))?;
+                    tokenizer.with_padding(None);
+                    tokenizer
+                        .with_truncation(None)
+                        .map_err(|error| load_error("tokenizer setup failed", &error))?;
+                    Ok((tokenizer, positions))
+                })
+                .await
+                .map_err(|error| {
+                    InlError::Inference(format!("native sparse tokenizer join failed: {error}"))
+                })?
+            })
+            .await
     }
 
     async fn loaded(&self) -> Result<Arc<Loaded>> {
@@ -272,10 +304,11 @@ impl SparseEncoder {
         if candidates.is_empty() {
             return Ok(0);
         }
-        let loaded = self.loaded().await?;
-        let limit = self.max_length.min(loaded.model.positions());
+        let (tokenizer, limit) = self.tokenizer().await?;
+        let tokenizer = tokenizer.clone();
+        let limit = *limit;
         let counted = tokio::task::spawn_blocking(move || -> Result<usize> {
-            Ok(tokenize_all(&loaded.tokenizer, &candidates)?
+            Ok(tokenize_all(&tokenizer, &candidates)?
                 .iter()
                 .filter(|ids| ids.len() >= limit)
                 .count())
@@ -514,14 +547,11 @@ impl SparseEngine for SparseEncoder {
     }
 
     async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
-        let loaded = self.loaded().await?;
+        let (tokenizer, _) = self.tokenizer().await?;
+        let tokenizer = tokenizer.clone();
         let texts = texts.to_vec();
         tokio::task::spawn_blocking(move || -> Result<Vec<usize>> {
-            let mut counter = loaded.tokenizer.clone();
-            counter
-                .with_truncation(None)
-                .map_err(|error| load_error("tokenizer setup failed", &error))?;
-            Ok(tokenize_all(&counter, &texts)?
+            Ok(tokenize_all(&tokenizer, &texts)?
                 .iter()
                 .map(Vec::len)
                 .collect())
@@ -756,6 +786,27 @@ pub(crate) mod tests {
     fn longest_first_orders_by_token_length_and_keeps_ties_in_input_order() {
         assert_eq!(longest_first(&[3, 9, 3, 7, 9]), vec![1, 4, 3, 0, 2]);
         assert!(longest_first(&[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn token_counts_and_count_truncated_do_not_load_model_weights() {
+        let encoder = SparseEncoder::new(tiny_options()).unwrap();
+        assert!(!encoder.is_loaded());
+        let counts = SparseEngine::token_counts(
+            &encoder,
+            &["hello world".to_string(), "one two three".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(counts.len(), 2);
+        assert!(counts.iter().all(|&n| n > 0));
+        assert!(!encoder.is_loaded());
+        let truncated = encoder
+            .count_truncated(&["a ".repeat(4000)])
+            .await
+            .unwrap();
+        assert_eq!(truncated, 1);
+        assert!(!encoder.is_loaded());
     }
 
     #[test]

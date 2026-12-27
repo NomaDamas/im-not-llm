@@ -17,7 +17,9 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use tokenizers::{Tokenizer, TruncationParams};
+use tokio::sync::OnceCell;
 
 pub const DEFAULT_GEMMA2_MODEL_ID: &str = "google/embeddinggemma-2";
 pub const DEFAULT_GEMMA2_ORT_REPO: &str = "onnx-community/embeddinggemma-2-ONNX";
@@ -338,6 +340,10 @@ fn fetch_onnx_with_data(source: &ModelSource, name: &str, cache_dir: &Path) -> O
     }
 }
 
+const ORT_STAGED_DIR: &str = "ort-staged";
+const ORT_STAGED_USED_STAMP: &str = ".used";
+const ORT_STAGED_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 fn materialize_external_pair(
     model_path: &Path,
     data_path: &Path,
@@ -363,12 +369,14 @@ fn materialize_external_pair(
     hasher.update(real_data.to_string_lossy().as_bytes());
     let digest = hasher.finalize();
     let key: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
-    let stage_dir = cache_dir.join("ort-staged").join(key);
+    let stage_dir = cache_dir.join(ORT_STAGED_DIR).join(&key);
     std::fs::create_dir_all(&stage_dir)?;
     let staged_model = stage_dir.join(model_name);
     let staged_data = stage_dir.join(data_name);
     stage_file(&real_model, &staged_model)?;
     stage_file(&real_data, &staged_data)?;
+    let _ = std::fs::write(stage_dir.join(ORT_STAGED_USED_STAMP), b"");
+    prune_stale_ort_staged(cache_dir, Some(&key), ORT_STAGED_MAX_AGE);
     Ok(staged_model)
 }
 
@@ -379,14 +387,61 @@ fn stage_file(src: &Path, dst: &Path) -> Result<()> {
             return Ok(());
         }
         let _ = std::fs::remove_file(dst);
+    } else if std::fs::symlink_metadata(dst).is_ok() {
+        let _ = std::fs::remove_file(dst);
     }
     if std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(src, dst).is_ok() {
         return Ok(());
     }
     let tmp = dst.with_extension(format!("part.{}", std::process::id()));
     std::fs::copy(src, &tmp)?;
     std::fs::rename(&tmp, dst)?;
     Ok(())
+}
+
+pub fn prune_stale_ort_staged(cache_dir: &Path, keep_key: Option<&str>, max_age: Duration) -> usize {
+    let root = cache_dir.join(ORT_STAGED_DIR);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return 0;
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if keep_key.is_some_and(|keep| entry.file_name().to_str() == Some(keep)) {
+            continue;
+        }
+        let has_broken_link = std::fs::read_dir(&path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|child| {
+                let p = child.path();
+                std::fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                    && std::fs::metadata(&p).is_err()
+            });
+        let stamp_mtime = std::fs::metadata(path.join(ORT_STAGED_USED_STAMP))
+            .or_else(|_| std::fs::metadata(&path))
+            .and_then(|m| m.modified())
+            .ok();
+        let expired = stamp_mtime
+            .and_then(|ts| now.duration_since(ts).ok())
+            .is_some_and(|age| age >= max_age);
+        if (has_broken_link || expired) && std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 fn fetch_first_tower(
@@ -1042,6 +1097,7 @@ fn expand_placeholders(text: &str, kinds: &[(&str, &[String])]) -> Result<String
 pub struct OrtDenseEmbedder {
     options: OrtGemma2Options,
     inner: LoadSlot<Arc<LoadedCore>>,
+    tokenizer: OnceCell<Tokenizer>,
 }
 
 impl OrtDenseEmbedder {
@@ -1050,7 +1106,29 @@ impl OrtDenseEmbedder {
         Ok(Self {
             options,
             inner: LoadSlot::new(),
+            tokenizer: OnceCell::new(),
         })
+    }
+
+    async fn tokenizer(&self) -> Result<&Tokenizer> {
+        self.tokenizer
+            .get_or_try_init(|| async {
+                let repo = resolve_gemma2_ort_model_id(&self.options.id);
+                let cache_dir = self.options.cache_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    let source = ModelSource::resolve(&repo, model_cache_dir(cache_dir.as_deref()))?;
+                    let mut tokenizer = Tokenizer::from_file(source.fetch("tokenizer.json")?)
+                        .map_err(|e| ort_gemma2_error("tokenizer parse failed", e))?;
+                    tokenizer.with_padding(None);
+                    tokenizer
+                        .with_truncation(None)
+                        .map_err(|e| ort_gemma2_error("tokenizer setup failed", e))?;
+                    Ok(tokenizer)
+                })
+                .await
+                .map_err(|e| ort_gemma2_error("tokenizer join failed", e))?
+            })
+            .await
     }
 
     fn execution_plan(&self) -> Result<ExecutionPlan> {
@@ -1085,17 +1163,13 @@ impl DenseEngine for OrtDenseEmbedder {
     }
 
     async fn token_counts(&self, texts: &[String]) -> Result<Vec<usize>> {
-        let loaded = self.loaded().await?;
+        let tokenizer = self.tokenizer().await?.clone();
         let texts = texts.to_vec();
         tokio::task::spawn_blocking(move || {
-            let mut counter = loaded.tokenizer.clone();
-            counter
-                .with_truncation(None)
-                .map_err(|e| ort_gemma2_error("tokenizer setup failed", e))?;
             texts
                 .iter()
                 .map(|text| {
-                    counter
+                    tokenizer
                         .encode(text.as_str(), true)
                         .map(|enc| enc.len())
                         .map_err(|e| ort_gemma2_error("tokenizer encode failed", e))
@@ -1320,5 +1394,41 @@ mod tests {
             &[("<|image|>", &[]), ("<|video|>", &[]), ("<|audio|>", &[])]
         )
         .is_err());
+    }
+
+    #[test]
+    fn prune_stale_ort_staged_removes_expired_and_broken_dirs() {
+        let cache = tempfile::tempdir().unwrap();
+        let staged = cache.path().join(ORT_STAGED_DIR);
+        let kept = staged.join("keep-key");
+        let expired = staged.join("old-key");
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::create_dir_all(&expired).unwrap();
+        std::fs::write(kept.join(ORT_STAGED_USED_STAMP), b"").unwrap();
+        std::fs::write(expired.join(ORT_STAGED_USED_STAMP), b"").unwrap();
+        let removed = prune_stale_ort_staged(cache.path(), Some("keep-key"), Duration::ZERO);
+        assert_eq!(removed, 1);
+        assert!(kept.exists());
+        assert!(!expired.exists());
+    }
+
+    #[tokio::test]
+    async fn ort_dense_token_counts_does_not_load_onnx_session() {
+        let model_dir = tempfile::tempdir().unwrap();
+        let tokenizer_src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../inl-sparse/tests/fixtures/tiny_splade/tokenizer.json");
+        std::fs::copy(&tokenizer_src, model_dir.path().join("tokenizer.json")).unwrap();
+        let embedder = OrtDenseEmbedder::new(
+            OrtGemma2Options::default().with_id(model_dir.path().display().to_string()),
+        )
+        .unwrap();
+        assert!(!embedder.is_loaded());
+        let counts = embedder
+            .token_counts(&["hello world".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(counts.len(), 1);
+        assert!(counts[0] > 0);
+        assert!(!embedder.is_loaded());
     }
 }
