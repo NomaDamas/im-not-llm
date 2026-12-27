@@ -15,9 +15,9 @@ Use it two ways, both backed by the same engines:
 ## Install
 
 ```sh
-cargo install inl-server --version 0.4.4 --locked
+cargo install inl-server --version 0.4.5 --locked
 # NVIDIA host with the CUDA toolkit installed:
-cargo install inl-server --version 0.4.4 --locked --features cuda
+cargo install inl-server --version 0.4.5 --locked --features cuda
 ```
 
 For Rust applications:
@@ -28,7 +28,7 @@ inl-text = "0.1.3"
 inl-sparse = "0.1.4"
 inl-late = "0.1.1"
 inl-vision = "0.1.2"
-inl-server = { version = "0.4.4", default-features = false }
+inl-server = { version = "0.4.5", default-features = false }
 ```
 
 `inl-server` without default features exposes the daemon library without its

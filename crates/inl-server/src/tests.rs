@@ -1670,6 +1670,10 @@ async fn prune_stale_serve_dirs_cleans_dead_dirs_and_keeps_live_server() {
 
     let live_dir = root.path().join("live-instance");
     let live = start_in(&live_dir, 0).await;
+    let foreign = root.path().join("foreign-launcher");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::write(foreign.join("host"), "127.0.0.1\n").unwrap();
+    std::fs::write(foreign.join("port"), "59998\n").unwrap();
     let stop = Arc::new(tokio::sync::Notify::new());
     let signal = stop.clone();
     let task = tokio::spawn(async move { live.run_until(async move { signal.notified().await }).await });
@@ -1678,6 +1682,8 @@ async fn prune_stale_serve_dirs_cleans_dead_dirs_and_keeps_live_server() {
     assert_eq!(cleaned, 1);
     assert!(!dead.exists());
     assert!(live_dir.join("port").exists());
+    assert!(foreign.join("host").exists());
+    assert!(foreign.join("port").exists());
 
     stop.notify_one();
     task.await.unwrap().unwrap();
